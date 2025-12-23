@@ -73,7 +73,7 @@ impl RoomManager {
         thread_rng()
             .sample_iter(&Alphanumeric)
             .take(4)
-            .map(|c| c.to_ascii_uppercase())
+            .map(|c| char::from(c).to_ascii_uppercase())
             .collect()
     }
 }
