@@ -1,4 +1,9 @@
-import init, { apply_action as coreApply, new_game as coreNewGame } from './pkg/horsey_wasm';
+import init, {
+  apply_action as coreApply,
+  legal_actions as coreLegal,
+  new_game as coreNewGame,
+  state_hash as coreHash
+} from './pkg/horsey_wasm';
 
 let initialized: Promise<void> | null = null;
 
@@ -9,12 +14,22 @@ async function ensureInit() {
   return initialized;
 }
 
-export async function newGame() {
+export async function newGame(numPlayers: number, seed: number) {
   await ensureInit();
-  return coreNewGame();
+  return coreNewGame(numPlayers, BigInt(seed));
 }
 
-export async function applyAction(state: unknown, action: unknown) {
+export async function legalActions(state: unknown, player: number) {
   await ensureInit();
-  return coreApply(state as any, action as any);
+  return coreLegal(state as any, player);
+}
+
+export async function applyAction(state: unknown, player: number, action: unknown) {
+  await ensureInit();
+  return coreApply(state as any, player, action as any);
+}
+
+export async function stateHash(state: unknown) {
+  await ensureInit();
+  return coreHash(state as any);
 }

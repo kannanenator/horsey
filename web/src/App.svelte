@@ -1,23 +1,57 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { applyAction, newGame } from './lib/wasm';
+  import { applyAction, legalActions, newGame } from './lib/wasm';
 
-  type GameState = { turn: number; log: string[] };
+  type TileEffect = 'oasis_plus_one' | 'mirage_minus_one';
+  type FinalBetKind = 'winner' | 'loser';
 
-  type ServerMessage =
-    | { type: 'room_state'; room_code: string; state: GameState }
-    | { type: 'action_accepted'; room_code: string; state: GameState }
-    | { type: 'action_rejected'; room_code: string; reason: string };
+  type Action =
+    | { type: 'roll' }
+    | { type: 'place_tile'; at: number; effect: TileEffect }
+    | { type: 'take_leg_bet'; camel: number }
+    | { type: 'take_final_bet'; kind: FinalBetKind; camel: number };
+
+  type Tile = { owner: number; effect: TileEffect };
+  type Space = { stack: number[]; tile?: Tile | null };
+  type PlayerState = { coins: number; leg_bets: any[]; final_bets: any[] };
+  type GameState = {
+    phase: string;
+    track_len: number;
+    camels: number[];
+    board: Space[];
+    dice: { available: number[]; rng_seed: string };
+    players: PlayerState[];
+    current_player: number;
+    leg: { leg_bet_supply: Record<number, number[]>; rolled_count: number };
+    events: any[];
+  };
+
+  type PlayerInfo = { id: number; name: string };
 
   let localState: GameState | null = null;
-  let serverState: GameState | null = null;
-  let loadingWasm = true;
+  let localLegal: Action[] = [];
+  let numPlayers = 2;
+  let seed = 123;
+  let tilePos = 3;
+  let tileEffect: TileEffect = 'oasis_plus_one';
+  let betCamel = 0;
+  let finalBetCamel = 0;
+  let finalBetKind: FinalBetKind = 'winner';
+  let localStatus = '';
 
   let ws: WebSocket | null = null;
-  let roomCodeInput = '';
-  let joinedRoom = '';
-  let lastMessage = '';
-  let connectionStatus: 'disconnected' | 'connecting' | 'connected' | 'error' = 'disconnected';
+  let roomCode = '';
+  let roomId = '';
+  let myName = 'Player';
+  let myPlayerId: number | null = null;
+  let serverState: GameState | null = null;
+  let serverPlayers: PlayerInfo[] = [];
+  let serverEvents: any[] = [];
+  let seq = 1;
+  let serverStatus = '';
+  let createNumPlayers = 2;
+  let createSeed = 999;
+
   const serverUrl = 'ws://localhost:3001/ws';
 
   onMount(async () => {
@@ -25,165 +59,290 @@
   });
 
   async function startLocalGame() {
-    const state = await newGame();
-    localState = state as GameState;
-    loadingWasm = false;
+    try {
+      localState = (await newGame(numPlayers, seed)) as GameState;
+      localStatus = 'Local game started';
+      await refreshLocalLegal();
+    } catch (err) {
+      localStatus = `Error starting game: ${err}`;
+    }
   }
 
-  async function nextLocalTurn() {
+  async function refreshLocalLegal() {
     if (!localState) return;
-    const updated = await applyAction(localState, 'IncrementTurn');
-    localState = updated as GameState;
+    try {
+      localLegal = (await legalActions(localState, localState.current_player)) as Action[];
+    } catch (err) {
+      localLegal = [];
+      localStatus = `Failed to load legal actions: ${err}`;
+    }
   }
 
-  function setupSocket(socket: WebSocket) {
-    socket.onopen = () => {
-      connectionStatus = 'connected';
-      lastMessage = 'Connected to server';
-    };
-    socket.onclose = () => {
-      connectionStatus = 'disconnected';
-      lastMessage = 'Connection closed';
-      ws = null;
-    };
-    socket.onerror = () => {
-      connectionStatus = 'error';
-      lastMessage = 'WebSocket error';
-    };
-    socket.onmessage = (event) => {
-      handleServerMessage(event.data);
-    };
+  function hasLegal(type: Action['type']) {
+    if (localLegal.length === 0) {
+      return true;
+    }
+    return localLegal.some((a) => a.type === type);
   }
 
-  async function ensureSocket(): Promise<WebSocket> {
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      return ws;
+  async function runLocalAction(action: Action) {
+    if (!localState) return;
+    try {
+      localState = (await applyAction(localState, localState.current_player, action)) as GameState;
+      localStatus = `Action ${action.type} applied`;
+    } catch (err) {
+      localStatus = `Action failed: ${err}`;
+    } finally {
+      await refreshLocalLegal();
     }
+  }
 
-    if (ws && ws.readyState === WebSocket.CONNECTING) {
-      return new Promise((resolve) => {
-        ws?.addEventListener('open', () => resolve(ws as WebSocket), { once: true });
-      });
+  function camelLabel(id: number) {
+    return `Camel ${id + 1}`;
+  }
+
+  function eventLabel(event: any) {
+    if (!event) return '';
+    switch (event.type) {
+      case 'die_drawn':
+        return `Die: ${camelLabel(event.camel)} rolled ${event.value}`;
+      case 'camel_moved':
+        return `${camelLabel(event.camel)} moved ${event.from}→${event.to}`;
+      case 'tile_triggered':
+        return `Tile at ${event.at} (${event.effect})`;
+      case 'coin_change':
+        return `P${event.player + 1} ${event.delta > 0 ? '+' : ''}${event.delta} (${event.reason})`;
+      case 'leg_ended':
+        return `Leg ended: ${event.standings?.map((c: number) => camelLabel(c)).join(', ')}`;
+      case 'game_ended':
+        return `Game ended`;
+      default:
+        return JSON.stringify(event);
     }
+  }
 
-    connectionStatus = 'connecting';
-    const socket = new WebSocket(serverUrl);
-    ws = socket;
-    setupSocket(socket);
+  function formatBoard(state: GameState) {
+    return state.board
+      .map((space, idx) => {
+        const stack = space.stack.length ? space.stack.map((c) => camelLabel(c)).join(' / ') : '-';
+        const tile = space.tile ? ` [${space.tile.effect} by P${space.tile.owner + 1}]` : '';
+        return `${idx}: ${stack}${tile}`;
+      })
+      .filter((row) => row.includes('/') || row.includes('Camel') || row.includes('['))
+      .join('\n');
+  }
 
-    return new Promise((resolve, reject) => {
-      socket.addEventListener('open', () => resolve(socket), { once: true });
-      socket.addEventListener('error', (event) => reject(event), { once: true });
-    });
+  function ensureSocket(): WebSocket {
+    if (ws && ws.readyState === WebSocket.OPEN) return ws;
+    ws = new WebSocket(serverUrl);
+    ws.onmessage = (evt) => handleServerMessage(evt.data);
+    ws.onopen = () => {
+      serverStatus = 'Connected';
+    };
+    ws.onclose = () => {
+      serverStatus = 'Disconnected';
+    };
+    ws.onerror = () => {
+      serverStatus = 'WS error';
+    };
+    return ws;
   }
 
   function handleServerMessage(raw: string) {
     try {
-      const data = JSON.parse(raw) as ServerMessage;
-      if (data.type === 'room_state') {
-        joinedRoom = data.room_code;
-        serverState = data.state;
-        roomCodeInput = data.room_code;
-        lastMessage = `Joined room ${data.room_code}`;
-      } else if (data.type === 'action_accepted') {
-        serverState = data.state;
-        joinedRoom = data.room_code;
-        lastMessage = 'Action accepted';
-      } else if (data.type === 'action_rejected') {
-        lastMessage = `Rejected: ${data.reason}`;
+      const msg = JSON.parse(raw);
+      switch (msg.type) {
+        case 'room_created':
+          roomId = msg.room_id;
+          roomCode = msg.room_code;
+          serverStatus = `Room created: ${roomCode}`;
+          break;
+        case 'player_joined':
+          serverPlayers = msg.players;
+          serverStatus = 'Player joined';
+          break;
+        case 'room_state':
+          roomId = msg.room_id;
+          serverState = msg.state;
+          serverPlayers = msg.players || serverPlayers;
+          serverEvents = msg.state?.events ?? [];
+          if (myName) {
+            const found = serverPlayers.find((p) => p.name === myName);
+            if (found) myPlayerId = found.id;
+          }
+          serverStatus = 'State synced';
+          break;
+        case 'action_accepted':
+          serverState = msg.state;
+          serverEvents = msg.events ?? [];
+          serverStatus = `Action seq ${msg.seq} accepted`;
+          break;
+        case 'action_rejected':
+          serverStatus = `Rejected seq ${msg.seq}: ${msg.reason}`;
+          break;
       }
     } catch (err) {
       console.error('Failed to parse server message', err);
     }
   }
 
-  async function createRoom() {
-    const socket = await ensureSocket();
-    socket.send(JSON.stringify({ type: 'create_room' }));
+  function createRoom() {
+    const socket = ensureSocket();
+    const payload = {
+      type: 'create_room',
+      num_players: createNumPlayers,
+      seed: createSeed
+    };
+    socket.send(JSON.stringify(payload));
   }
 
-  async function joinRoom() {
-    const code = roomCodeInput.trim().toUpperCase();
-    if (!code) return;
-    const socket = await ensureSocket();
-    socket.send(JSON.stringify({ type: 'join_room', room_code: code }));
+  function joinRoom() {
+    const socket = ensureSocket();
+    socket.send(JSON.stringify({ type: 'join_room', room_code: roomCode.trim().toUpperCase(), name: myName }));
   }
 
-  async function nextServerTurn() {
-    if (!joinedRoom) {
-      lastMessage = 'Join a room first';
+  async function submitRemoteAction(action: Action) {
+    if (!serverState || !roomId || myPlayerId === null) {
+      serverStatus = 'Join a room first';
       return;
     }
-    const socket = await ensureSocket();
-    socket.send(
-      JSON.stringify({ type: 'submit_action', room_code: joinedRoom, action: 'IncrementTurn' })
-    );
+    const socket = ensureSocket();
+    socket.send(JSON.stringify({ type: 'submit_action', room_id: roomId, seq: seq++, action }));
   }
+
 </script>
 
 <main>
   <h1>🐎 Horsey</h1>
-  <p class="status">Toy engine for local + multiplayer testing</p>
+  <p class="status">Minimal Camel Up–like engine (WASM + WS)</p>
 
   <section class="card">
     <div class="section-title">
       <span class="pill">Solo (WASM)</span>
-      <span>Play locally in-browser</span>
+      <span>Deterministic local play</span>
     </div>
-    {#if loadingWasm}
-      <p>Loading WASM…</p>
-    {:else}
-      <div class="row" style="align-items: center; justify-content: space-between;">
-        <div>
-          <div class="pill">Turn {localState?.turn ?? 0}</div>
-          <ul class="log">
-            {#each localState?.log ?? [] as entry}
-              <li>{entry}</li>
-            {/each}
-          </ul>
-        </div>
-        <button on:click={nextLocalTurn}>Next Turn</button>
+    <div class="row" style="margin-bottom: 0.75rem;">
+      <input type="number" min="2" max="8" bind:value={numPlayers} />
+      <input type="number" bind:value={seed} placeholder="Seed" />
+      <button on:click={startLocalGame}>Start Local Game</button>
+    </div>
+    {#if localState}
+      <p>Phase: {localState.phase} • Current player: P{localState.current_player + 1}</p>
+      <p>Dice left: {localState.dice.available.length}</p>
+      <pre>{formatBoard(localState)}</pre>
+      <div class="row">
+        <button on:click={() => runLocalAction({ type: 'roll' })} disabled={!hasLegal('roll')}>
+          Roll
+        </button>
+        <button
+          on:click={() => runLocalAction({ type: 'place_tile', at: tilePos, effect: tileEffect })}
+          disabled={!hasLegal('place_tile')}
+        >
+          Place Tile
+        </button>
+        <input type="number" min="1" max={localState.track_len - 1} bind:value={tilePos} />
+        <select bind:value={tileEffect}>
+          <option value="oasis_plus_one">Oasis (+1)</option>
+          <option value="mirage_minus_one">Mirage (-1)</option>
+        </select>
+      </div>
+      <div class="row" style="margin-top: 0.5rem;">
+        <button
+          on:click={() => runLocalAction({ type: 'take_leg_bet', camel: betCamel })}
+          disabled={!hasLegal('take_leg_bet')}
+        >
+          Take Leg Bet (Camel {betCamel + 1})
+        </button>
+        <input type="number" min="0" max="4" bind:value={betCamel} />
+        <button
+          on:click={() =>
+            runLocalAction({ type: 'take_final_bet', kind: finalBetKind, camel: finalBetCamel })}
+          disabled={!hasLegal('take_final_bet')}
+        >
+          Final Bet
+        </button>
+        <select bind:value={finalBetKind}>
+          <option value="winner">Winner</option>
+          <option value="loser">Loser</option>
+        </select>
+        <input type="number" min="0" max="4" bind:value={finalBetCamel} />
+      </div>
+      <div class="row" style="margin-top: 0.75rem;">
+        {#each localState.players as p, idx}
+          <div class="pill">P{idx + 1}: {p.coins} coins</div>
+        {/each}
+      </div>
+      <div class="log">
+        <strong>Events:</strong>
+        <ul>
+          {#each localState.events as evt}
+            <li>{eventLabel(evt)}</li>
+          {/each}
+        </ul>
       </div>
     {/if}
+    <p class="status">{localStatus}</p>
   </section>
 
   <section class="card">
     <div class="section-title">
       <span class="pill">Multiplayer (WS)</span>
-      <span>Server authoritative rooms</span>
+      <span>Server authoritative</span>
     </div>
-    <div class="row" style="align-items: center;">
-      <div class="pill">Status: {connectionStatus}</div>
-      {#if joinedRoom}
-        <div class="pill">Room: {joinedRoom}</div>
-      {/if}
+    <div class="row" style="margin-bottom: 0.5rem;">
+      <input placeholder="Your name" bind:value={myName} />
     </div>
-    <div class="row" style="margin-top: 0.75rem;">
+    <div class="row" style="margin-bottom: 0.5rem;">
+      <input type="number" min="2" max="8" bind:value={createNumPlayers} />
+      <input type="number" bind:value={createSeed} placeholder="Seed" />
       <button on:click={createRoom}>Create Room</button>
-      <div style="flex: 1; min-width: 220px;">
-        <input
-          placeholder="Room code"
-          bind:value={roomCodeInput}
-          on:keydown={(e) => e.key === 'Enter' && joinRoom()}
-        />
-      </div>
+    </div>
+    <div class="row" style="margin-bottom: 0.5rem;">
+      <input placeholder="Room code" bind:value={roomCode} />
       <button on:click={joinRoom}>Join Room</button>
     </div>
 
-    <div class="row" style="margin-top: 1rem; align-items: center; justify-content: space-between;">
-      <div>
-        <div class="pill">Turn {serverState?.turn ?? 0}</div>
-        <ul class="log">
-          {#each serverState?.log ?? [] as entry}
-            <li>{entry}</li>
+    {#if serverState}
+      <p>Room: {roomCode} ({roomId})</p>
+      <p>Phase: {serverState.phase} • Current player: P{serverState.current_player + 1}</p>
+      <p>Dice left: {serverState.dice.available.length}</p>
+      <pre>{formatBoard(serverState)}</pre>
+      <div class="row">
+        <button on:click={() => submitRemoteAction({ type: 'roll' })}>Roll</button>
+        <button
+          on:click={() => submitRemoteAction({ type: 'place_tile', at: tilePos, effect: tileEffect })}
+        >
+          Place Tile
+        </button>
+        <button on:click={() => submitRemoteAction({ type: 'take_leg_bet', camel: betCamel })}>
+          Take Leg Bet
+        </button>
+        <button
+          on:click={() =>
+            submitRemoteAction({ type: 'take_final_bet', kind: finalBetKind, camel: finalBetCamel })}
+        >
+          Final Bet
+        </button>
+      </div>
+      <div class="row" style="margin-top: 0.5rem;">
+        {#each serverPlayers as p}
+          <div class="pill">P{p.id + 1}: {p.name}</div>
+        {/each}
+      </div>
+      <div class="row" style="margin-top: 0.5rem;">
+        {#each serverState.players as p, idx}
+          <div class="pill">P{idx + 1} coins: {p.coins}</div>
+        {/each}
+      </div>
+      <div class="log">
+        <strong>Events:</strong>
+        <ul>
+          {#each serverEvents as evt}
+            <li>{eventLabel(evt)}</li>
           {/each}
         </ul>
       </div>
-      <button on:click={nextServerTurn} disabled={!joinedRoom}>Next Turn</button>
-    </div>
-
-    {#if lastMessage}
-      <p class="status" style="margin-top: 0.75rem;">{lastMessage}</p>
     {/if}
+    <p class="status">{serverStatus}</p>
   </section>
 </main>

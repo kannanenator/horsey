@@ -1,29 +1,60 @@
-use horsey_core::{Action, GameState};
+use horsey_core::{Action, Event, GameState, PlayerId};
 use serde::{Deserialize, Serialize};
 
 pub type RoomCode = String;
+pub type RoomId = String;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlayerInfo {
+    pub id: PlayerId,
+    pub name: String,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientMessage {
-    CreateRoom,
-    JoinRoom { room_code: RoomCode },
-    SubmitAction { room_code: RoomCode, action: Action },
+    CreateRoom {
+        num_players: u8,
+        seed: Option<u64>,
+    },
+    JoinRoom {
+        room_code: RoomCode,
+        name: String,
+    },
+    SubmitAction {
+        room_id: RoomId,
+        seq: u64,
+        action: Action,
+    },
+    RequestSync {
+        room_id: RoomId,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMessage {
-    RoomState {
+    RoomCreated {
+        room_id: RoomId,
         room_code: RoomCode,
+    },
+    PlayerJoined {
+        room_id: RoomId,
+        players: Vec<PlayerInfo>,
+    },
+    RoomState {
+        room_id: RoomId,
         state: GameState,
+        current_player: PlayerId,
+        players: Vec<PlayerInfo>,
     },
     ActionAccepted {
-        room_code: RoomCode,
+        seq: u64,
         state: GameState,
+        events: Vec<Event>,
     },
     ActionRejected {
-        room_code: RoomCode,
+        seq: u64,
         reason: String,
     },
 }
