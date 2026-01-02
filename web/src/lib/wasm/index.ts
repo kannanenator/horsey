@@ -14,9 +14,14 @@ async function ensureInit() {
   return initialized;
 }
 
-export async function newGame(numPlayers: number, seed: number) {
+export async function newGame(
+  numPlayers: number,
+  seed: number,
+  trackLen: number,
+  horseCount: number
+) {
   await ensureInit();
-  return coreNewGame(numPlayers, BigInt(seed));
+  return coreNewGame(numPlayers, BigInt(seed), trackLen, horseCount);
 }
 
 export async function legalActions(state: unknown, player: number) {

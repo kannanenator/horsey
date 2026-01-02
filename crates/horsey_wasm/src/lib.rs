@@ -5,8 +5,13 @@ use horsey_core::{
 use wasm_bindgen::prelude::*;
 
 #[wasm_bindgen]
-pub fn new_game(num_players: u8, seed: u64) -> Result<JsValue, JsValue> {
-    let state = core_new(num_players, seed);
+pub fn new_game(
+    num_players: u8,
+    seed: u64,
+    track_len: u8,
+    horse_count: u8,
+) -> Result<JsValue, JsValue> {
+    let state = core_new(num_players, seed, track_len, horse_count);
     serde_wasm_bindgen::to_value(&state).map_err(|e| e.to_string().into())
 }
 

@@ -1,11 +1,11 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub type CamelId = u8;
+pub type HorseId = u8;
 pub type PlayerId = u8;
 
 pub const DEFAULT_TRACK_LEN: u8 = 16;
-pub const CAMEL_COUNT: usize = 5;
+pub const DEFAULT_HORSE_COUNT: u8 = 5;
 pub const STARTING_COINS: i32 = 3;
 const DEFAULT_SEED: u64 = 42;
 
@@ -13,7 +13,8 @@ const DEFAULT_SEED: u64 = 42;
 pub struct GameState {
     pub phase: Phase,
     pub track_len: u8,
-    pub camels: Vec<CamelId>,
+    pub horse_count: u8,
+    pub horses: Vec<HorseId>,
     pub board: Vec<Space>,
     pub dice: DiceState,
     pub players: Vec<PlayerState>,
@@ -25,7 +26,7 @@ pub struct GameState {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Space {
-    pub stack: Vec<CamelId>, // bottom -> top
+    pub stack: Vec<HorseId>, // bottom -> top
     pub tile: Option<Tile>,
 }
 
@@ -45,7 +46,7 @@ pub enum TileEffect {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DiceState {
-    pub available: Vec<CamelId>,
+    pub available: Vec<HorseId>,
     #[serde(with = "serde_u64_string")]
     pub rng_seed: u64,
 }
@@ -59,14 +60,14 @@ pub struct PlayerState {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LegBet {
-    pub camel: CamelId,
+    pub horse: HorseId,
     pub payout: i32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FinalBet {
     pub kind: FinalBetKind,
-    pub camel: CamelId,
+    pub horse: HorseId,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -79,7 +80,7 @@ pub enum FinalBetKind {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LegState {
-    pub leg_bet_supply: BTreeMap<CamelId, Vec<i32>>,
+    pub leg_bet_supply: BTreeMap<HorseId, Vec<i32>>,
     pub rolled_count: u8,
 }
 
@@ -98,21 +99,21 @@ pub enum Phase {
 pub enum Action {
     Roll,
     PlaceTile { at: u8, effect: TileEffect },
-    TakeLegBet { camel: CamelId },
-    TakeFinalBet { kind: FinalBetKind, camel: CamelId },
+    TakeLegBet { horse: HorseId },
+    TakeFinalBet { kind: FinalBetKind, horse: HorseId },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum Event {
     DieDrawn {
-        camel: CamelId,
+        horse: HorseId,
         value: u8,
     },
-    CamelMoved {
-        camel: CamelId,
+    HorseMoved {
+        horse: HorseId,
         from: u8,
         to: u8,
-        carried: Vec<CamelId>,
+        carried: Vec<HorseId>,
     },
     TileTriggered {
         at: u8,
@@ -125,10 +126,10 @@ pub enum Event {
         reason: String,
     },
     LegEnded {
-        standings: Vec<CamelId>,
+        standings: Vec<HorseId>,
     },
     GameEnded {
-        standings: Vec<CamelId>,
+        standings: Vec<HorseId>,
         scores: Vec<(PlayerId, i32)>,
     },
 }
@@ -193,8 +194,17 @@ impl Rng {
     }
 }
 
-pub fn new_game(num_players: u8, seed: u64) -> GameState {
-    let track_len = DEFAULT_TRACK_LEN;
+pub fn new_game(num_players: u8, seed: u64, track_len: u8, horse_count: u8) -> GameState {
+    let track_len = if track_len == 0 {
+        DEFAULT_TRACK_LEN
+    } else {
+        track_len.max(8)
+    };
+    let horse_count = if horse_count == 0 {
+        DEFAULT_HORSE_COUNT
+    } else {
+        horse_count.max(2).min(8)
+    };
     let mut board = vec![
         Space {
             stack: Vec::new(),
@@ -202,7 +212,7 @@ pub fn new_game(num_players: u8, seed: u64) -> GameState {
         };
         track_len as usize + 1
     ];
-    let camels: Vec<CamelId> = (0..CAMEL_COUNT as CamelId).collect();
+    let horses: Vec<HorseId> = (0..horse_count as HorseId).collect();
     let mut players = Vec::new();
     for _ in 0..num_players.max(2).min(8) {
         players.push(PlayerState {
@@ -214,24 +224,25 @@ pub fn new_game(num_players: u8, seed: u64) -> GameState {
 
     let mut rng = Rng::new(if seed == 0 { DEFAULT_SEED } else { seed });
     // initial placement
-    for camel in camels.iter().copied() {
+    for horse in horses.iter().copied() {
         let roll = rng.next_roll();
-        initial_place(&mut board, track_len, camel, roll);
+        initial_place(&mut board, track_len, horse, roll);
     }
 
     GameState {
         phase: Phase::InLeg,
         track_len,
-        camels,
+        horse_count,
+        horses,
         board,
         dice: DiceState {
-            available: (0..CAMEL_COUNT as CamelId).collect(),
+            available: (0..horse_count as HorseId).collect(),
             rng_seed: rng.state,
         },
         players,
         current_player: 0,
         leg: LegState {
-            leg_bet_supply: default_leg_bets(),
+            leg_bet_supply: default_leg_bets(horse_count),
             rolled_count: 0,
         },
         events: Vec::new(),
@@ -264,19 +275,19 @@ pub fn legal_actions(state: &GameState, player: PlayerId) -> Vec<Action> {
                         }
                     }
                 }
-                for camel in state.camels.iter().copied() {
-                    if let Some(supply) = state.leg.leg_bet_supply.get(&camel) {
+                for horse in state.horses.iter().copied() {
+                    if let Some(supply) = state.leg.leg_bet_supply.get(&horse) {
                         if !supply.is_empty() {
-                            actions.push(Action::TakeLegBet { camel });
+                            actions.push(Action::TakeLegBet { horse });
                         }
                     }
                     actions.push(Action::TakeFinalBet {
                         kind: FinalBetKind::Winner,
-                        camel,
+                        horse,
                     });
                     actions.push(Action::TakeFinalBet {
                         kind: FinalBetKind::Loser,
-                        camel,
+                        horse,
                     });
                 }
             }
@@ -311,13 +322,13 @@ pub fn apply_action(
                 return Err(GameError::InvalidAction("no dice available".into()));
             }
             let die_index = rng.next_range(next.dice.available.len() as u32) as usize;
-            let camel = next.dice.available.swap_remove(die_index);
+            let horse = next.dice.available.swap_remove(die_index);
             let roll = rng.next_roll();
-            next.events.push(Event::DieDrawn { camel, value: roll });
+            next.events.push(Event::DieDrawn { horse, value: roll });
 
-            let (from, to, carried, tile_owner, tile_effect) = move_camel(&mut next, camel, roll);
-            next.events.push(Event::CamelMoved {
-                camel,
+            let (from, to, carried, tile_owner, tile_effect) = move_horse(&mut next, horse, roll);
+            next.events.push(Event::HorseMoved {
+                horse,
                 from,
                 to,
                 carried,
@@ -335,7 +346,7 @@ pub fn apply_action(
             next.dice.rng_seed = rng.state;
             next.leg.rolled_count = next.leg.rolled_count.saturating_add(1);
 
-            if camel_finished(&next, camel) {
+            if horse_finished(&next, horse) {
                 end_game(&mut next);
             } else if next.dice.available.is_empty() {
                 end_leg(&mut next);
@@ -369,24 +380,24 @@ pub fn apply_action(
             });
             advance_player(&mut next);
         }
-        Action::TakeLegBet { camel } => {
+        Action::TakeLegBet { horse } => {
             let supply = next
                 .leg
                 .leg_bet_supply
-                .get_mut(&camel)
-                .ok_or_else(|| GameError::InvalidAction("invalid camel for leg bet".into()))?;
+                .get_mut(&horse)
+                .ok_or_else(|| GameError::InvalidAction("invalid horse for leg bet".into()))?;
             let payout = supply.pop().ok_or_else(|| {
-                GameError::InvalidAction("no leg bet payout left for camel".into())
+                GameError::InvalidAction("no leg bet payout left for horse".into())
             })?;
             next.players[player as usize]
                 .leg_bets
-                .push(LegBet { camel, payout });
+                .push(LegBet { horse, payout });
             advance_player(&mut next);
         }
-        Action::TakeFinalBet { kind, camel } => {
+        Action::TakeFinalBet { kind, horse } => {
             next.players[player as usize]
                 .final_bets
-                .push(FinalBet { kind, camel });
+                .push(FinalBet { kind, horse });
             advance_player(&mut next);
         }
     }
@@ -409,25 +420,25 @@ fn add_coins(state: &mut GameState, player: PlayerId, delta: i32, reason: &str) 
     }
 }
 
-fn camel_finished(state: &GameState, camel: CamelId) -> bool {
-    camel_position(&state.board, camel)
+fn horse_finished(state: &GameState, horse: HorseId) -> bool {
+    horse_position(&state.board, horse)
         .map(|(pos, _)| pos as u8 >= state.track_len)
         .unwrap_or(false)
 }
 
 fn end_leg(state: &mut GameState) {
-    let standings = camel_order(&state.board);
+    let standings = horse_order(&state.board);
     payout_leg_bets(state, standings.first().copied(), standings.get(1).copied());
     state.events.push(Event::LegEnded {
         standings: standings.clone(),
     });
-    state.leg.leg_bet_supply = default_leg_bets();
+    state.leg.leg_bet_supply = default_leg_bets(state.horse_count);
     state.leg.rolled_count = 0;
-    state.dice.available = (0..CAMEL_COUNT as CamelId).collect();
+    state.dice.available = (0..state.horse_count as HorseId).collect();
     // keep current player rotated where it left off
     if standings
         .first()
-        .map(|c| camel_finished(state, *c))
+        .map(|c| horse_finished(state, *c))
         .unwrap_or(false)
     {
         end_game(state);
@@ -435,21 +446,21 @@ fn end_leg(state: &mut GameState) {
 }
 
 fn end_game(state: &mut GameState) {
-    let camel_standings = camel_order(&state.board);
-    let player_scores = payout_final_bets(state, &camel_standings);
+    let horse_standings = horse_order(&state.board);
+    let player_scores = payout_final_bets(state, &horse_standings);
     state.phase = Phase::GameOver {
         standings: player_scores.clone(),
     };
     state.events.push(Event::GameEnded {
-        standings: camel_standings,
+        standings: horse_standings,
         scores: player_scores,
     });
 }
 
-fn default_leg_bets() -> BTreeMap<CamelId, Vec<i32>> {
+fn default_leg_bets(horse_count: u8) -> BTreeMap<HorseId, Vec<i32>> {
     let mut map = BTreeMap::new();
-    for camel in 0..CAMEL_COUNT as CamelId {
-        map.insert(camel, vec![2, 3, 5]); // highest at end of vec (pop)
+    for horse in 0..horse_count as HorseId {
+        map.insert(horse, vec![2, 3, 5]); // highest at end of vec (pop)
     }
     map
 }
@@ -481,11 +492,11 @@ fn can_place_tile(state: &GameState, pos: u8) -> bool {
         .unwrap_or(false)
 }
 
-fn camel_order(board: &[Space]) -> Vec<CamelId> {
-    let mut positions: Vec<(CamelId, i32, i32)> = Vec::new();
+fn horse_order(board: &[Space]) -> Vec<HorseId> {
+    let mut positions: Vec<(HorseId, i32, i32)> = Vec::new();
     for (pos, space) in board.iter().enumerate() {
-        for (stack_idx, camel) in space.stack.iter().enumerate() {
-            positions.push((*camel, pos as i32, stack_idx as i32));
+        for (stack_idx, horse) in space.stack.iter().enumerate() {
+            positions.push((*horse, pos as i32, stack_idx as i32));
         }
     }
     positions.sort_by(|a, b| {
@@ -493,13 +504,13 @@ fn camel_order(board: &[Space]) -> Vec<CamelId> {
             .then_with(|| b.2.cmp(&a.2)) // higher stack_idx = closer to top
             .then_with(|| a.0.cmp(&b.0))
     });
-    positions.into_iter().map(|(camel, _, _)| camel).collect()
+    positions.into_iter().map(|(horse, _, _)| horse).collect()
 }
 
-fn camel_position(board: &[Space], camel: CamelId) -> Option<(usize, usize)> {
+fn horse_position(board: &[Space], horse: HorseId) -> Option<(usize, usize)> {
     for (pos, space) in board.iter().enumerate() {
         for (idx, c) in space.stack.iter().enumerate() {
-            if *c == camel {
+            if *c == horse {
                 return Some((pos, idx));
             }
         }
@@ -507,14 +518,14 @@ fn camel_position(board: &[Space], camel: CamelId) -> Option<(usize, usize)> {
     None
 }
 
-fn move_camel(
+fn move_horse(
     state: &mut GameState,
-    camel: CamelId,
+    horse: HorseId,
     distance: u8,
-) -> (u8, u8, Vec<CamelId>, Option<PlayerId>, Option<TileEffect>) {
+) -> (u8, u8, Vec<HorseId>, Option<PlayerId>, Option<TileEffect>) {
     let (pos, stack_idx) =
-        camel_position(&state.board, camel).expect("camel must exist on board to move");
-    let moving_stack: Vec<CamelId> = state.board[pos].stack.split_off(stack_idx);
+        horse_position(&state.board, horse).expect("horse must exist on board to move");
+    let moving_stack: Vec<HorseId> = state.board[pos].stack.split_off(stack_idx);
     let target = pos as i32 + distance as i32;
     let mut target = target.clamp(0, state.track_len as i32) as u8;
 
@@ -545,7 +556,7 @@ fn move_camel(
     (pos as u8, target, moving_stack, tile_owner, tile_effect)
 }
 
-fn place_moving_stack(board: &mut [Space], mut stack: Vec<CamelId>, target: u8, place_below: bool) {
+fn place_moving_stack(board: &mut [Space], mut stack: Vec<HorseId>, target: u8, place_below: bool) {
     if let Some(space) = board.get_mut(target as usize) {
         if place_below {
             let mut new_stack = stack.clone();
@@ -557,20 +568,20 @@ fn place_moving_stack(board: &mut [Space], mut stack: Vec<CamelId>, target: u8, 
     }
 }
 
-fn initial_place(board: &mut [Space], track_len: u8, camel: CamelId, distance: u8) {
+fn initial_place(board: &mut [Space], track_len: u8, horse: HorseId, distance: u8) {
     let origin = board.get_mut(0).expect("track must have start");
-    origin.stack.push(camel);
+    origin.stack.push(horse);
     let target = (distance as usize).min(track_len as usize);
     let moving = origin.stack.split_off(origin.stack.len() - 1);
     place_moving_stack(board, moving, target as u8, false);
 }
 
-fn payout_leg_bets(state: &mut GameState, first: Option<CamelId>, second: Option<CamelId>) {
+fn payout_leg_bets(state: &mut GameState, first: Option<HorseId>, second: Option<HorseId>) {
     for (pid, player) in state.players.iter_mut().enumerate() {
         for bet in player.leg_bets.drain(..) {
-            let delta = if Some(bet.camel) == first {
+            let delta = if Some(bet.horse) == first {
                 bet.payout
-            } else if Some(bet.camel) == second {
+            } else if Some(bet.horse) == second {
                 1
             } else {
                 -1
@@ -585,7 +596,7 @@ fn payout_leg_bets(state: &mut GameState, first: Option<CamelId>, second: Option
     }
 }
 
-fn payout_final_bets(state: &mut GameState, standings: &[CamelId]) -> Vec<(PlayerId, i32)> {
+fn payout_final_bets(state: &mut GameState, standings: &[HorseId]) -> Vec<(PlayerId, i32)> {
     let mut winner_payouts = [8, 5, 3, 2, 1];
     let mut loser_payouts = [8, 5, 3, 2, 1];
     let winner = standings.first().copied();
@@ -596,12 +607,12 @@ fn payout_final_bets(state: &mut GameState, standings: &[CamelId]) -> Vec<(Playe
         for bet in player.final_bets.iter() {
             let (correct, payout_table, idx_ref) = match bet.kind {
                 FinalBetKind::Winner => (
-                    Some(bet.camel) == winner,
+                    Some(bet.horse) == winner,
                     &mut winner_payouts[..],
                     &mut winner_index,
                 ),
                 FinalBetKind::Loser => (
-                    Some(bet.camel) == loser,
+                    Some(bet.horse) == loser,
                     &mut loser_payouts[..],
                     &mut loser_index,
                 ),
@@ -639,8 +650,8 @@ mod tests {
 
     #[test]
     fn deterministic_replay() {
-        let mut s1 = new_game(3, 123);
-        let mut s2 = new_game(3, 123);
+        let mut s1 = new_game(3, 123, DEFAULT_TRACK_LEN, DEFAULT_HORSE_COUNT);
+        let mut s2 = new_game(3, 123, DEFAULT_TRACK_LEN, DEFAULT_HORSE_COUNT);
         // take a predictable sequence: roll until leg ends
         loop {
             let legal1 = legal_actions(&s1, s1.current_player);
@@ -656,13 +667,13 @@ mod tests {
 
     #[test]
     fn moving_middle_carries_above_only() {
-        let mut state = new_game(2, 1);
+        let mut state = new_game(2, 1, DEFAULT_TRACK_LEN, DEFAULT_HORSE_COUNT);
         state.board.iter_mut().for_each(|s| {
             s.stack.clear();
             s.tile = None;
         });
         state.board[3].stack = vec![0, 1, 2];
-        let (from, to, carried, _, _) = move_camel(&mut state, 1, 2);
+        let (from, to, carried, _, _) = move_horse(&mut state, 1, 2);
         assert_eq!((from, to), (3, 5));
         assert_eq!(carried, vec![1, 2]);
         assert_eq!(state.board[3].stack, vec![0]);
@@ -671,7 +682,7 @@ mod tests {
 
     #[test]
     fn tile_adjacency_rule_enforced() {
-        let mut state = new_game(2, 2);
+        let mut state = new_game(2, 2, DEFAULT_TRACK_LEN, DEFAULT_HORSE_COUNT);
         state.board.iter_mut().for_each(|s| {
             s.stack.clear();
             s.tile = None;
@@ -699,24 +710,24 @@ mod tests {
 
     #[test]
     fn leg_scoring_sanity() {
-        let mut state = new_game(2, 3);
+        let mut state = new_game(2, 3, DEFAULT_TRACK_LEN, DEFAULT_HORSE_COUNT);
         state.board.iter_mut().for_each(|s| {
             s.stack.clear();
             s.tile = None;
         });
         state.board[5].stack = vec![0];
-        state.board[6].stack = vec![1, 2]; // camel 2 on top leads
+        state.board[6].stack = vec![1, 2]; // horse 2 on top leads
         state.leg.leg_bet_supply.insert(2, vec![5]);
         let take_bet = apply_action(
             &state,
             state.current_player,
-            Action::TakeLegBet { camel: 2 },
+            Action::TakeLegBet { horse: 2 },
         )
         .unwrap();
         let mut bet_state = take_bet.clone();
         bet_state.dice.available = vec![2]; // ensure a final roll ends the leg
         let ended = apply_action(&bet_state, bet_state.current_player, Action::Roll).unwrap();
-        // camel 2 first, camel 1 second
+        // horse 2 first, horse 1 second
         let player0_coins = ended.players[0].coins;
         assert!(player0_coins > STARTING_COINS);
     }

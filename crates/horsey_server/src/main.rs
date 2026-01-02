@@ -116,10 +116,20 @@ async fn process_ws_message(
     match msg {
         Ok(Message::Text(text)) => {
             match decode_client_message(&text) {
-                Ok(ClientMessage::CreateRoom { num_players, seed }) => {
+                Ok(ClientMessage::CreateRoom {
+                    num_players,
+                    seed,
+                    track_len,
+                    horse_count,
+                }) => {
                     let (created, broadcaster) = {
                         let mut manager = state.rooms.lock().await;
-                        manager.create_room(num_players, seed.unwrap_or_default())
+                        manager.create_room(
+                            num_players,
+                            seed.unwrap_or_default(),
+                            track_len,
+                            horse_count,
+                        )
                     };
                     *current_room = Some(created.room_id.clone());
                     *room_receiver = Some(broadcaster.subscribe());
@@ -289,6 +299,8 @@ impl RoomManager {
         &mut self,
         num_players: u8,
         seed: u64,
+        track_len: u8,
+        horse_count: u8,
     ) -> (CreatedRoom, broadcast::Sender<ServerMessage>) {
         let room_id = self.generate_id(8);
         let mut room_code = self.generate_code();
@@ -296,7 +308,7 @@ impl RoomManager {
             room_code = self.generate_code();
         }
 
-        let state = new_game(num_players, seed);
+        let state = new_game(num_players, seed, track_len, horse_count);
         let capacity = state.players.len();
         let (broadcaster, _) = broadcast::channel(64);
 

@@ -8,16 +8,17 @@
   type Action =
     | { type: 'roll' }
     | { type: 'place_tile'; at: number; effect: TileEffect }
-    | { type: 'take_leg_bet'; camel: number }
-    | { type: 'take_final_bet'; kind: FinalBetKind; camel: number };
+    | { type: 'take_leg_bet'; horse: number }
+    | { type: 'take_final_bet'; kind: FinalBetKind; horse: number };
 
   type Tile = { owner: number; effect: TileEffect };
   type Space = { stack: number[]; tile?: Tile | null };
   type PlayerState = { coins: number; leg_bets: any[]; final_bets: any[] };
   type GameState = {
-    phase: string;
+    phase: any;
     track_len: number;
-    camels: number[];
+    horse_count: number;
+    horses: number[];
     board: Space[];
     dice: { available: number[]; rng_seed: string };
     players: PlayerState[];
@@ -34,10 +35,12 @@
   let seed = 123;
   let tilePos = 3;
   let tileEffect: TileEffect = 'oasis_plus_one';
-  let betCamel = 0;
-  let finalBetCamel = 0;
+  let betHorse = 0;
+  let finalBetHorse = 0;
   let finalBetKind: FinalBetKind = 'winner';
   let localStatus = '';
+  let localTrackLen = 16;
+  let localHorseCount = 5;
 
   let ws: WebSocket | null = null;
   let roomCode = '';
@@ -51,16 +54,16 @@
   let serverStatus = '';
   let createNumPlayers = 2;
   let createSeed = 999;
+  let createTrackLen = 16;
+  let createHorseCount = 5;
 
   const serverUrl = 'ws://localhost:3001/ws';
 
-  onMount(async () => {
-    await startLocalGame();
-  });
+  onMount(() => {});
 
   async function startLocalGame() {
     try {
-      localState = (await newGame(numPlayers, seed)) as GameState;
+      localState = (await newGame(numPlayers, seed, localTrackLen, localHorseCount)) as GameState;
       localStatus = 'Local game started';
       await refreshLocalLegal();
     } catch (err) {
@@ -85,6 +88,14 @@
     return localLegal.some((a) => a.type === type);
   }
 
+  function isGameOver(state: GameState | null) {
+    if (!state) return false;
+    if (typeof state.phase === 'string') {
+      return state.phase === 'game_over';
+    }
+    return Boolean(state.phase?.game_over);
+  }
+
   async function runLocalAction(action: Action) {
     if (!localState) return;
     try {
@@ -97,23 +108,53 @@
     }
   }
 
-  function camelLabel(id: number) {
-    return `Camel ${id + 1}`;
+  function endLocalGame() {
+    if (!localState) return;
+    const standings = localState.players.map((p, idx) => [idx, p.coins]);
+    localState = {
+      ...localState,
+      phase: { game_over: { standings } }
+    };
+    localStatus = 'Game ended manually';
+    localLegal = [];
+  }
+
+  function horseLabel(id: number) {
+    return `Horse ${id + 1}`;
   }
 
   function eventLabel(event: any) {
     if (!event) return '';
+    if (event.HorseMoved) {
+      return `${horseLabel(event.HorseMoved.horse)} moved ${event.HorseMoved.from}→${event.HorseMoved.to}`;
+    }
+    if (event.DieDrawn) {
+      return `Die: ${horseLabel(event.DieDrawn.horse)} rolled ${event.DieDrawn.value}`;
+    }
+    if (event.TileTriggered) {
+      return `Tile at ${event.TileTriggered.at} (${event.TileTriggered.effect})`;
+    }
+    if (event.CoinChange) {
+      const delta = event.CoinChange.delta;
+      return `P${event.CoinChange.player + 1} ${delta > 0 ? '+' : ''}${delta} (${event.CoinChange.reason})`;
+    }
+    if (event.LegEnded) {
+      return `Leg ended: ${event.LegEnded.standings?.map((c: number) => horseLabel(c)).join(', ')}`;
+    }
+    if (event.GameEnded) {
+      return `Game ended`;
+    }
     switch (event.type) {
       case 'die_drawn':
-        return `Die: ${camelLabel(event.camel)} rolled ${event.value}`;
-      case 'camel_moved':
-        return `${camelLabel(event.camel)} moved ${event.from}→${event.to}`;
+        return `Die: ${horseLabel(event.horse)} rolled ${event.value}`;
+      case 'horse_moved':
+        return `${horseLabel(event.horse)} moved ${event.from}→${event.to}`;
       case 'tile_triggered':
         return `Tile at ${event.at} (${event.effect})`;
       case 'coin_change':
         return `P${event.player + 1} ${event.delta > 0 ? '+' : ''}${event.delta} (${event.reason})`;
       case 'leg_ended':
-        return `Leg ended: ${event.standings?.map((c: number) => camelLabel(c)).join(', ')}`;
+        return `Leg ended: ${event.standings?.map((c: number) => horseLabel(c)).join(', ')}`;
       case 'game_ended':
         return `Game ended`;
       default:
@@ -124,11 +165,11 @@
   function formatBoard(state: GameState) {
     return state.board
       .map((space, idx) => {
-        const stack = space.stack.length ? space.stack.map((c) => camelLabel(c)).join(' / ') : '-';
+        const stack = space.stack.length ? space.stack.map((c) => horseLabel(c)).join(' / ') : '-';
         const tile = space.tile ? ` [${space.tile.effect} by P${space.tile.owner + 1}]` : '';
         return `${idx}: ${stack}${tile}`;
       })
-      .filter((row) => row.includes('/') || row.includes('Camel') || row.includes('['))
+      .filter((row) => row.includes('/') || row.includes('Horse') || row.includes('['))
       .join('\n');
   }
 
@@ -191,7 +232,9 @@
     const payload = {
       type: 'create_room',
       num_players: createNumPlayers,
-      seed: createSeed
+      seed: createSeed,
+      track_len: createTrackLen,
+      horse_count: createHorseCount
     };
     socket.send(JSON.stringify(payload));
   }
@@ -214,20 +257,31 @@
 
 <main>
   <h1>🐎 Horsey</h1>
-  <p class="status">Minimal Camel Up–like engine (WASM + WS)</p>
+      <p class="status">Minimal Camel Up–like engine (WASM + WS)</p>
 
   <section class="card">
     <div class="section-title">
       <span class="pill">Solo (WASM)</span>
       <span>Deterministic local play</span>
     </div>
-    <div class="row" style="margin-bottom: 0.75rem;">
-      <input type="number" min="2" max="8" bind:value={numPlayers} />
-      <input type="number" bind:value={seed} placeholder="Seed" />
-      <button on:click={startLocalGame}>Start Local Game</button>
-    </div>
+    {#if !localState || isGameOver(localState)}
+      <div class="row" style="margin-bottom: 0.75rem; align-items: center;">
+        <label for="local-players">Players</label>
+        <input id="local-players" type="number" min="2" max="8" bind:value={numPlayers} />
+        <label for="local-seed">Seed</label>
+        <input id="local-seed" type="number" bind:value={seed} />
+        <label for="local-track">Track</label>
+        <input id="local-track" type="number" min="8" max="30" bind:value={localTrackLen} />
+        <label for="local-horses">Horses</label>
+        <input id="local-horses" type="number" min="2" max="8" bind:value={localHorseCount} />
+        <button on:click={startLocalGame}>Start Local Game</button>
+      </div>
+    {/if}
     {#if localState}
-      <p>Phase: {localState.phase} • Current player: P{localState.current_player + 1}</p>
+      <p>
+        Phase: {typeof localState.phase === 'string' ? localState.phase : 'game_over'} • Current
+        player: P{localState.current_player + 1}
+      </p>
       <p>Dice left: {localState.dice.available.length}</p>
       <pre>{formatBoard(localState)}</pre>
       <div class="row">
@@ -248,15 +302,15 @@
       </div>
       <div class="row" style="margin-top: 0.5rem;">
         <button
-          on:click={() => runLocalAction({ type: 'take_leg_bet', camel: betCamel })}
+          on:click={() => runLocalAction({ type: 'take_leg_bet', horse: betHorse })}
           disabled={!hasLegal('take_leg_bet')}
         >
-          Take Leg Bet (Camel {betCamel + 1})
+          Take Leg Bet (Horse {betHorse + 1})
         </button>
-        <input type="number" min="0" max="4" bind:value={betCamel} />
+        <input type="number" min="0" max={localState.horse_count - 1} bind:value={betHorse} />
         <button
           on:click={() =>
-            runLocalAction({ type: 'take_final_bet', kind: finalBetKind, camel: finalBetCamel })}
+            runLocalAction({ type: 'take_final_bet', kind: finalBetKind, horse: finalBetHorse })}
           disabled={!hasLegal('take_final_bet')}
         >
           Final Bet
@@ -265,13 +319,23 @@
           <option value="winner">Winner</option>
           <option value="loser">Loser</option>
         </select>
-        <input type="number" min="0" max="4" bind:value={finalBetCamel} />
+        <input type="number" min="0" max={localState.horse_count - 1} bind:value={finalBetHorse} />
       </div>
       <div class="row" style="margin-top: 0.75rem;">
         {#each localState.players as p, idx}
           <div class="pill">P{idx + 1}: {p.coins} coins</div>
         {/each}
       </div>
+      {#if isGameOver(localState)}
+        <div class="log">
+          <strong>Final standings:</strong>
+          <ul>
+            {#each localState.phase.game_over.standings as entry}
+              <li>P{entry[0] + 1}: {entry[1]} coins</li>
+            {/each}
+          </ul>
+        </div>
+      {/if}
       <div class="log">
         <strong>Events:</strong>
         <ul>
@@ -280,6 +344,11 @@
           {/each}
         </ul>
       </div>
+      {#if !isGameOver(localState)}
+        <div style="margin-top: 1rem;">
+          <button on:click={endLocalGame}>End Game</button>
+        </div>
+      {/if}
     {/if}
     <p class="status">{localStatus}</p>
   </section>
@@ -295,6 +364,8 @@
     <div class="row" style="margin-bottom: 0.5rem;">
       <input type="number" min="2" max="8" bind:value={createNumPlayers} />
       <input type="number" bind:value={createSeed} placeholder="Seed" />
+      <input type="number" min="8" max="30" bind:value={createTrackLen} placeholder="Track" />
+      <input type="number" min="2" max="8" bind:value={createHorseCount} placeholder="Horses" />
       <button on:click={createRoom}>Create Room</button>
     </div>
     <div class="row" style="margin-bottom: 0.5rem;">
@@ -314,12 +385,12 @@
         >
           Place Tile
         </button>
-        <button on:click={() => submitRemoteAction({ type: 'take_leg_bet', camel: betCamel })}>
+        <button on:click={() => submitRemoteAction({ type: 'take_leg_bet', horse: betHorse })}>
           Take Leg Bet
         </button>
         <button
           on:click={() =>
-            submitRemoteAction({ type: 'take_final_bet', kind: finalBetKind, camel: finalBetCamel })}
+            submitRemoteAction({ type: 'take_final_bet', kind: finalBetKind, horse: finalBetHorse })}
         >
           Final Bet
         </button>

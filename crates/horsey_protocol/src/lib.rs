@@ -16,6 +16,8 @@ pub enum ClientMessage {
     CreateRoom {
         num_players: u8,
         seed: Option<u64>,
+        track_len: u8,
+        horse_count: u8,
     },
     JoinRoom {
         room_code: RoomCode,

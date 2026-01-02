@@ -31,7 +31,7 @@ The server listens on `http://localhost:3001` (`/ws` for websockets). The web ap
 The engine now supports a minimal, deterministic Camel Up–like loop:
 - Actions: roll, place tile (+1/-1, not adjacent), take leg bet, take final bet (winner/loser). Legs end automatically when all dice are rolled.
 - Events are stored per action for UI animation/logging.
-- Legs score after all dice rolled; game ends when a camel crosses the track length (16).
+- Legs score after all dice rolled; game ends when a horse crosses the track length.
 
 ### Solo (local WASM)
 1. Open `http://localhost:5173`.
