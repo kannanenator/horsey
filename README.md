@@ -28,18 +28,19 @@ The server listens on `http://localhost:3001` (`/ws` for websockets). The web ap
 
 ## Playing (Milestone 2)
 
-The engine now supports a minimal, deterministic Camel Up–like loop:
+The engine now supports a minimal, deterministic Horsey game loop:
 - Actions: roll, place tile (+1/-1, not adjacent), take leg bet, take final bet (winner/loser). Legs end automatically when all dice are rolled.
 - Events are stored per action for UI animation/logging.
 - Legs score after all dice rolled; game ends when a horse crosses the track length.
+- Track length and number of horses are configurable at game start.
 
 ### Solo (local WASM)
 1. Open `http://localhost:5173`.
-2. Choose player count and seed, start a local game.
+2. Choose player count, seed, track length, and number of horses, then start a local game.
 3. Use the action buttons that are currently legal (via WASM `legal_actions`).
 
 ### Multiplayer (WS, server authoritative)
-1. Create a room (choose player count + seed) or join with a room code.
+1. Create a room (choose player count, seed, track length, and number of horses) or join with a room code.
 2. Send actions over WebSocket; server validates turn order and legality using the shared core.
 3. Events and state updates broadcast to all players.
 
