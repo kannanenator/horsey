@@ -1,9 +1,10 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
-  import { applyAction, legalActions, newGame } from './lib/wasm';
+  import { tick } from 'svelte';
+  import { aiChooseAction, applyAction, legalActions, newGame } from './lib/wasm';
 
   type TileEffect = 'oasis_plus_one' | 'mirage_minus_one';
   type FinalBetKind = 'winner' | 'loser';
+  type Difficulty = 'Easy' | 'Medium' | 'Hard';
 
   type Action =
     | { type: 'roll' }
@@ -23,49 +24,146 @@
     dice: { available: number[]; rng_seed: string };
     players: PlayerState[];
     current_player: number;
-    leg: { leg_bet_supply: Record<number, number[]>; rolled_count: number };
+    leg: { leg_bet_supply: any; rolled_count: number };
     events: any[];
   };
 
-  type PlayerInfo = { id: number; name: string };
+  type NormalizedEvent = { type: string; [key: string]: any };
 
   let localState: GameState | null = null;
   let localLegal: Action[] = [];
-  let numPlayers = 2;
-  let seed = 123;
-  let tilePos = 3;
-  let tileEffect: TileEffect = 'oasis_plus_one';
-  let betHorse = 0;
-  let finalBetHorse = 0;
-  let finalBetKind: FinalBetKind = 'winner';
   let localStatus = '';
+
+  let numPlayers = 2;
+  let aiPlayers = 1;
+  let difficulty: Difficulty = 'Medium';
+  let seed = 123;
   let localTrackLen = 16;
   let localHorseCount = 5;
+  let animationSpeed: 'Slow' | 'Normal' | 'Fast' = 'Normal';
+  let skipAnimations = false;
 
-  let ws: WebSocket | null = null;
-  let roomCode = '';
-  let roomId = '';
-  let myName = 'Player';
-  let myPlayerId: number | null = null;
-  let serverState: GameState | null = null;
-  let serverPlayers: PlayerInfo[] = [];
-  let serverEvents: any[] = [];
-  let seq = 1;
-  let serverStatus = '';
-  let createNumPlayers = 2;
-  let createSeed = 999;
-  let createTrackLen = 16;
-  let createHorseCount = 5;
+  let eventsQueue: NormalizedEvent[] = [];
+  let activeEvent: NormalizedEvent | null = null;
+  let eventHistory: NormalizedEvent[] = [];
+  let animating = false;
+  let aiRunning = false;
+  let aiStep = 0;
 
-  const serverUrl = 'ws://localhost:3001/ws';
+  let coinToasts: { id: number; player: number; message: string }[] = [];
+  let toastId = 0;
 
-  onMount(() => {});
+  let banner: { title: string; subtitle?: string } | null = null;
+
+  let selectedTile = '';
+  let selectedLegBet: number | null = null;
+  let selectedFinalBet = '';
+
+  let highlightedHorse: number | null = null;
+  let highlightedSpaces: number[] = [];
+  let tileFlash: number | null = null;
+
+  $: if (aiPlayers > numPlayers - 1) aiPlayers = Math.max(0, numPlayers - 1);
+  $: if (aiPlayers < 0) aiPlayers = 0;
+  $: if (skipAnimations) {
+    eventsQueue = [];
+    activeEvent = null;
+  }
+
+  const horseColors = ['#fb7185', '#f59e0b', '#22c55e', '#0ea5e9', '#a855f7', '#f97316', '#14b8a6', '#64748b'];
+
+  function isGameOver(state: GameState | null) {
+    if (!state) return false;
+    if (typeof state.phase === 'string') return state.phase === 'game_over';
+    return Boolean(state.phase?.game_over);
+  }
+
+  function isAiPlayer(id: number) {
+    return id > 0 && id <= aiPlayers;
+  }
+
+  function horseLabel(id: number) {
+    return `Horse ${id + 1}`;
+  }
+
+  function formatBoard(state: GameState) {
+    return state.board
+      .map((space, idx) => {
+        const stack = space.stack.length ? space.stack.map((c) => horseLabel(c)).join(' / ') : '-';
+        const tile = space.tile ? ` [${space.tile.effect} by P${space.tile.owner + 1}]` : '';
+        return `${idx}: ${stack}${tile}`;
+      })
+      .filter((row) => row.includes('/') || row.includes('Horse') || row.includes('['))
+      .join('\n');
+  }
+
+  function normalizeEvent(evt: any): NormalizedEvent | null {
+    if (!evt) return null;
+    if (evt.type) return evt as NormalizedEvent;
+    const keys = Object.keys(evt);
+    if (keys.length === 0) return null;
+    const key = keys[0];
+    const payload = evt[key] ?? {};
+    return { type: toSnake(key), ...payload };
+  }
+
+  function toSnake(name: string) {
+    return name
+      .replace(/([a-z])([A-Z])/g, '$1_$2')
+      .replace(/\s+/g, '_')
+      .toLowerCase();
+  }
+
+  function eventLabel(evt: NormalizedEvent) {
+    switch (evt.type) {
+      case 'die_drawn':
+        return `P${evt.player + 1} rolled ${horseLabel(evt.horse)} (${evt.value})`;
+      case 'horse_moved':
+        return `${horseLabel(evt.horse)} moved ${evt.from}→${evt.to}`;
+      case 'tile_placed':
+        return `P${evt.player + 1} placed ${evt.effect === 'oasis_plus_one' ? '+1' : '-1'} tile at ${evt.at}`;
+      case 'leg_bet_taken':
+        return `P${evt.player + 1} took leg bet on ${horseLabel(evt.horse)} (${evt.payout})`;
+      case 'final_bet_taken':
+        return `P${evt.player + 1} took ${evt.kind} bet on ${horseLabel(evt.horse)}`;
+      case 'tile_triggered':
+        return `Tile at ${evt.at} (${evt.effect})`;
+      case 'coin_change': {
+        const delta = evt.delta;
+        return `P${evt.player + 1} ${delta > 0 ? '+' : ''}${delta} (${evt.reason})`;
+      }
+      case 'leg_ended':
+        return `Leg ended: ${evt.standings?.map((c: number) => horseLabel(c)).join(', ')}`;
+      case 'game_ended':
+        return 'Game ended';
+      default:
+        return JSON.stringify(evt);
+    }
+  }
+
+  function generateRandomSeed() {
+    seed = Math.floor(Math.random() * 1_000_000_000);
+  }
+
+  function parseTileEffect(effect: string): TileEffect {
+    return effect === 'mirage_minus_one' ? 'mirage_minus_one' : 'oasis_plus_one';
+  }
+
+  function parseFinalBetKind(kind: string): FinalBetKind {
+    return kind === 'loser' ? 'loser' : 'winner';
+  }
 
   async function startLocalGame() {
     try {
       localState = (await newGame(numPlayers, seed, localTrackLen, localHorseCount)) as GameState;
       localStatus = 'Local game started';
+      eventsQueue = [];
+      activeEvent = null;
+      eventHistory = [];
+      banner = null;
+      aiStep = 0;
       await refreshLocalLegal();
+      await maybeRunAiTurns();
     } catch (err) {
       localStatus = `Error starting game: ${err}`;
     }
@@ -81,31 +179,187 @@
     }
   }
 
-  function hasLegal(type: Action['type']) {
+  function legalRoll() {
+    if (!localState) return false;
     if (localLegal.length === 0) {
-      return true;
+      return localState.dice.available.length > 0;
     }
-    return localLegal.some((a) => a.type === type);
+    return localLegal.some((a) => a.type === 'roll');
   }
 
-  function isGameOver(state: GameState | null) {
-    if (!state) return false;
-    if (typeof state.phase === 'string') {
-      return state.phase === 'game_over';
-    }
-    return Boolean(state.phase?.game_over);
+  function legalTileOptions() {
+    return localLegal.filter((a) => a.type === 'place_tile') as Array<
+      { type: 'place_tile'; at: number; effect: TileEffect }
+    >;
+  }
+
+  function legalLegBetOptions() {
+    return localLegal
+      .filter((a) => a.type === 'take_leg_bet')
+      .map((a) => (a as { type: 'take_leg_bet'; horse: number }).horse);
+  }
+
+  function legalFinalBetOptions() {
+    return localLegal.filter((a) => a.type === 'take_final_bet') as Array<
+      { type: 'take_final_bet'; kind: FinalBetKind; horse: number }
+    >;
+  }
+
+  function actionDisabled() {
+    return animating || aiRunning || (localState && isAiPlayer(localState.current_player));
   }
 
   async function runLocalAction(action: Action) {
     if (!localState) return;
     try {
-      localState = (await applyAction(localState, localState.current_player, action)) as GameState;
+      const next = (await applyAction(localState, localState.current_player, action)) as GameState;
+      applyStateUpdate(next);
       localStatus = `Action ${action.type} applied`;
     } catch (err) {
       localStatus = `Action failed: ${err}`;
     } finally {
       await refreshLocalLegal();
+      await maybeRunAiTurns();
     }
+  }
+
+  function applyStateUpdate(next: GameState) {
+    localState = next;
+    const normalized = (next.events ?? []).map(normalizeEvent).filter(Boolean) as NormalizedEvent[];
+    eventsQueue = [...eventsQueue, ...normalized];
+    eventHistory = [...eventHistory, ...normalized];
+    if (skipAnimations) {
+      eventsQueue = [];
+      activeEvent = null;
+    } else {
+      void processEventQueue();
+    }
+  }
+
+  async function processEventQueue() {
+    if (animating || skipAnimations) return;
+    animating = true;
+    while (eventsQueue.length > 0 && !skipAnimations) {
+      const evt = eventsQueue.shift() as NormalizedEvent;
+      activeEvent = evt;
+      applyHighlights(evt);
+      if (evt.type === 'coin_change') {
+        pushToast(evt.player, `${evt.delta > 0 ? '+' : ''}${evt.delta}`);
+      }
+      if (evt.type === 'leg_ended') {
+        banner = { title: 'Leg complete', subtitle: 'Bets resolved' };
+        setTimeout(() => {
+          banner = null;
+        }, animationDelay());
+      }
+      if (evt.type === 'game_ended') {
+        banner = null;
+      }
+      await wait(animationDelay());
+      clearHighlights();
+      if (evt.type === 'leg_ended') {
+        banner = null;
+      }
+    }
+    activeEvent = null;
+    animating = false;
+  }
+
+  function applyHighlights(evt: NormalizedEvent) {
+    highlightedHorse = null;
+    highlightedSpaces = [];
+    tileFlash = null;
+    if (evt.type === 'die_drawn') {
+      highlightedHorse = evt.horse;
+    }
+    if (evt.type === 'horse_moved') {
+      highlightedHorse = evt.horse;
+      highlightedSpaces = [evt.from, evt.to];
+    }
+    if (evt.type === 'tile_triggered') {
+      tileFlash = evt.at;
+    }
+  }
+
+  function clearHighlights() {
+    highlightedHorse = null;
+    highlightedSpaces = [];
+    tileFlash = null;
+  }
+
+  function animationDelay() {
+    switch (animationSpeed) {
+      case 'Slow':
+        return 850;
+      case 'Fast':
+        return 220;
+      default:
+        return 450;
+    }
+  }
+
+  function wait(ms: number) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  function pushToast(player: number, message: string) {
+    const id = toastId++;
+    coinToasts = [...coinToasts, { id, player, message }];
+    setTimeout(() => {
+      coinToasts = coinToasts.filter((t) => t.id !== id);
+    }, 1200);
+  }
+
+  async function maybeRunAiTurns() {
+    if (!localState || isGameOver(localState)) return;
+    if (!isAiPlayer(localState.current_player)) return;
+
+    aiRunning = true;
+    let steps = 0;
+    while (localState && isAiPlayer(localState.current_player) && !isGameOver(localState)) {
+      if (steps > 20) break;
+      const action = (await aiChooseAction(
+        localState,
+        localState.current_player,
+        difficulty,
+        seed + aiStep
+      )) as Action;
+      aiStep += 1;
+      const next = (await applyAction(localState, localState.current_player, action)) as GameState;
+      applyStateUpdate(next);
+      await refreshLocalLegal();
+      if (!skipAnimations) {
+        await processEventQueue();
+      }
+      steps += 1;
+      await tick();
+      await wait(0);
+    }
+    aiRunning = false;
+  }
+
+  function legBetSupplyEntries(state: GameState) {
+    return state.horses.map((horse) => ({
+      horse,
+      payouts: getLegBetSupply(state, horse)
+    }));
+  }
+
+  function getLegBetSupply(state: GameState, horse: number): number[] {
+    const supply = state.leg.leg_bet_supply;
+    if (!supply) return [];
+    if (supply instanceof Map) {
+      return supply.get(horse) || supply.get(String(horse)) || [];
+    }
+    return supply[horse] || supply[String(horse)] || [];
+  }
+
+  function finalBetsForPlayer(state: GameState, player: number) {
+    return state.players[player].final_bets || [];
+  }
+
+  function boardColumns(state: GameState) {
+    return Math.min(8, state.track_len + 1);
   }
 
   function endLocalGame() {
@@ -115,305 +369,348 @@
       ...localState,
       phase: { game_over: { standings } }
     };
+    banner = { title: 'Game over', subtitle: 'Ended manually' };
     localStatus = 'Game ended manually';
-    localLegal = [];
   }
 
-  function horseLabel(id: number) {
-    return `Horse ${id + 1}`;
+  function gameStandings(state: GameState | null) {
+    if (!state || typeof state.phase === 'string') return [];
+    return state.phase?.game_over?.standings ?? [];
   }
-
-  function eventLabel(event: any) {
-    if (!event) return '';
-    if (event.HorseMoved) {
-      return `${horseLabel(event.HorseMoved.horse)} moved ${event.HorseMoved.from}→${event.HorseMoved.to}`;
-    }
-    if (event.DieDrawn) {
-      return `Die: ${horseLabel(event.DieDrawn.horse)} rolled ${event.DieDrawn.value}`;
-    }
-    if (event.TileTriggered) {
-      return `Tile at ${event.TileTriggered.at} (${event.TileTriggered.effect})`;
-    }
-    if (event.CoinChange) {
-      const delta = event.CoinChange.delta;
-      return `P${event.CoinChange.player + 1} ${delta > 0 ? '+' : ''}${delta} (${event.CoinChange.reason})`;
-    }
-    if (event.LegEnded) {
-      return `Leg ended: ${event.LegEnded.standings?.map((c: number) => horseLabel(c)).join(', ')}`;
-    }
-    if (event.GameEnded) {
-      return `Game ended`;
-    }
-    switch (event.type) {
-      case 'die_drawn':
-        return `Die: ${horseLabel(event.horse)} rolled ${event.value}`;
-      case 'horse_moved':
-        return `${horseLabel(event.horse)} moved ${event.from}→${event.to}`;
-      case 'tile_triggered':
-        return `Tile at ${event.at} (${event.effect})`;
-      case 'coin_change':
-        return `P${event.player + 1} ${event.delta > 0 ? '+' : ''}${event.delta} (${event.reason})`;
-      case 'leg_ended':
-        return `Leg ended: ${event.standings?.map((c: number) => horseLabel(c)).join(', ')}`;
-      case 'game_ended':
-        return `Game ended`;
-      default:
-        return JSON.stringify(event);
-    }
-  }
-
-  function formatBoard(state: GameState) {
-    return state.board
-      .map((space, idx) => {
-        const stack = space.stack.length ? space.stack.map((c) => horseLabel(c)).join(' / ') : '-';
-        const tile = space.tile ? ` [${space.tile.effect} by P${space.tile.owner + 1}]` : '';
-        return `${idx}: ${stack}${tile}`;
-      })
-      .filter((row) => row.includes('/') || row.includes('Horse') || row.includes('['))
-      .join('\n');
-  }
-
-  function ensureSocket(): WebSocket {
-    if (ws && ws.readyState === WebSocket.OPEN) return ws;
-    ws = new WebSocket(serverUrl);
-    ws.onmessage = (evt) => handleServerMessage(evt.data);
-    ws.onopen = () => {
-      serverStatus = 'Connected';
-    };
-    ws.onclose = () => {
-      serverStatus = 'Disconnected';
-    };
-    ws.onerror = () => {
-      serverStatus = 'WS error';
-    };
-    return ws;
-  }
-
-  function handleServerMessage(raw: string) {
-    try {
-      const msg = JSON.parse(raw);
-      switch (msg.type) {
-        case 'room_created':
-          roomId = msg.room_id;
-          roomCode = msg.room_code;
-          serverStatus = `Room created: ${roomCode}`;
-          break;
-        case 'player_joined':
-          serverPlayers = msg.players;
-          serverStatus = 'Player joined';
-          break;
-        case 'room_state':
-          roomId = msg.room_id;
-          serverState = msg.state;
-          serverPlayers = msg.players || serverPlayers;
-          serverEvents = msg.state?.events ?? [];
-          if (myName) {
-            const found = serverPlayers.find((p) => p.name === myName);
-            if (found) myPlayerId = found.id;
-          }
-          serverStatus = 'State synced';
-          break;
-        case 'action_accepted':
-          serverState = msg.state;
-          serverEvents = msg.events ?? [];
-          serverStatus = `Action seq ${msg.seq} accepted`;
-          break;
-        case 'action_rejected':
-          serverStatus = `Rejected seq ${msg.seq}: ${msg.reason}`;
-          break;
-      }
-    } catch (err) {
-      console.error('Failed to parse server message', err);
-    }
-  }
-
-  function createRoom() {
-    const socket = ensureSocket();
-    const payload = {
-      type: 'create_room',
-      num_players: createNumPlayers,
-      seed: createSeed,
-      track_len: createTrackLen,
-      horse_count: createHorseCount
-    };
-    socket.send(JSON.stringify(payload));
-  }
-
-  function joinRoom() {
-    const socket = ensureSocket();
-    socket.send(JSON.stringify({ type: 'join_room', room_code: roomCode.trim().toUpperCase(), name: myName }));
-  }
-
-  async function submitRemoteAction(action: Action) {
-    if (!serverState || !roomId || myPlayerId === null) {
-      serverStatus = 'Join a room first';
-      return;
-    }
-    const socket = ensureSocket();
-    socket.send(JSON.stringify({ type: 'submit_action', room_id: roomId, seq: seq++, action }));
-  }
-
 </script>
 
-<main>
-  <h1>🐎 Horsey</h1>
-      <p class="status">Minimal Camel Up–like engine (WASM + WS)</p>
-
-  <section class="card">
-    <div class="section-title">
-      <span class="pill">Solo (WASM)</span>
-      <span>Deterministic local play</span>
+<main class="layout">
+  <header class="hero">
+    <div>
+      <p class="overline">Horsey</p>
+      <h1>Solo strategy, animated.</h1>
+      <p class="subtitle">Play against bots with deterministic rolls and snappy event playback.</p>
     </div>
+    <div class="hero-card">
+      <h3>Solo setup</h3>
+      <p>Choose players, bots, and seed before you start.</p>
+      <div class="hero-meta">
+        <span>Seed: {seed}</span>
+        <span>Track: {localTrackLen}</span>
+        <span>Horses: {localHorseCount}</span>
+      </div>
+    </div>
+  </header>
+
+  <section class="panel">
+    <div class="panel-header">
+      <div>
+        <h2>Solo game</h2>
+        <p class="status">{localStatus}</p>
+      </div>
+      {#if localState && !isGameOver(localState)}
+        <button class="ghost" on:click={endLocalGame}>End game</button>
+      {/if}
+    </div>
+
     {#if !localState || isGameOver(localState)}
-      <div class="row" style="margin-bottom: 0.75rem; align-items: center;">
-        <label for="local-players">Players</label>
-        <input id="local-players" type="number" min="2" max="8" bind:value={numPlayers} />
-        <label for="local-seed">Seed</label>
-        <input id="local-seed" type="number" bind:value={seed} />
-        <label for="local-track">Track</label>
-        <input id="local-track" type="number" min="8" max="30" bind:value={localTrackLen} />
-        <label for="local-horses">Horses</label>
-        <input id="local-horses" type="number" min="2" max="8" bind:value={localHorseCount} />
-        <button on:click={startLocalGame}>Start Local Game</button>
+      <div class="settings-grid">
+        <label>
+          Players
+          <input type="number" min="2" max="8" bind:value={numPlayers} />
+        </label>
+        <label>
+          AI players
+          <input type="number" min="0" max={numPlayers - 1} bind:value={aiPlayers} />
+        </label>
+        <label>
+          Difficulty
+          <select bind:value={difficulty}>
+            <option value="Easy">Easy</option>
+            <option value="Medium">Medium</option>
+            <option value="Hard">Hard</option>
+          </select>
+        </label>
+        <label>
+          Seed
+          <div class="inline-input">
+            <input type="number" bind:value={seed} />
+            <button class="ghost" on:click={generateRandomSeed}>Random</button>
+          </div>
+        </label>
+        <label>
+          Track length
+          <input type="number" min="8" max="30" bind:value={localTrackLen} />
+        </label>
+        <label>
+          Horses
+          <input type="number" min="2" max="8" bind:value={localHorseCount} />
+        </label>
+        <label>
+          Animation speed
+          <select bind:value={animationSpeed}>
+            <option value="Slow">Slow</option>
+            <option value="Normal">Normal</option>
+            <option value="Fast">Fast</option>
+          </select>
+        </label>
+        <label class="toggle">
+          <input type="checkbox" bind:checked={skipAnimations} />
+          Skip animations
+        </label>
+        <div class="settings-action">
+          <button on:click={startLocalGame}>Start new game</button>
+        </div>
       </div>
     {/if}
+
     {#if localState}
-      <p>
-        Phase: {typeof localState.phase === 'string' ? localState.phase : 'game_over'} • Current
-        player: P{localState.current_player + 1}
-      </p>
-      <p>Dice left: {localState.dice.available.length}</p>
-      <pre>{formatBoard(localState)}</pre>
-      <div class="row">
-        <button on:click={() => runLocalAction({ type: 'roll' })} disabled={!hasLegal('roll')}>
-          Roll
-        </button>
-        <button
-          on:click={() => runLocalAction({ type: 'place_tile', at: tilePos, effect: tileEffect })}
-          disabled={!hasLegal('place_tile')}
-        >
-          Place Tile
-        </button>
-        <input type="number" min="1" max={localState.track_len - 1} bind:value={tilePos} />
-        <select bind:value={tileEffect}>
-          <option value="oasis_plus_one">Oasis (+1)</option>
-          <option value="mirage_minus_one">Mirage (-1)</option>
-        </select>
-      </div>
-      <div class="row" style="margin-top: 0.5rem;">
-        <button
-          on:click={() => runLocalAction({ type: 'take_leg_bet', horse: betHorse })}
-          disabled={!hasLegal('take_leg_bet')}
-        >
-          Take Leg Bet (Horse {betHorse + 1})
-        </button>
-        <input type="number" min="0" max={localState.horse_count - 1} bind:value={betHorse} />
-        <button
-          on:click={() =>
-            runLocalAction({ type: 'take_final_bet', kind: finalBetKind, horse: finalBetHorse })}
-          disabled={!hasLegal('take_final_bet')}
-        >
-          Final Bet
-        </button>
-        <select bind:value={finalBetKind}>
-          <option value="winner">Winner</option>
-          <option value="loser">Loser</option>
-        </select>
-        <input type="number" min="0" max={localState.horse_count - 1} bind:value={finalBetHorse} />
-      </div>
-      <div class="row" style="margin-top: 0.75rem;">
-        {#each localState.players as p, idx}
-          <div class="pill">P{idx + 1}: {p.coins} coins</div>
-        {/each}
-      </div>
-      {#if isGameOver(localState)}
-        <div class="log">
-          <strong>Final standings:</strong>
-          <ul>
-            {#each localState.phase.game_over.standings as entry}
-              <li>P{entry[0] + 1}: {entry[1]} coins</li>
+      <div class="hud">
+        <div class="hud-card">
+          <p class="label">Current turn</p>
+          <h3>P{localState.current_player + 1}</h3>
+          <p class="sub">{isAiPlayer(localState.current_player) ? 'AI bot' : 'Human player'}</p>
+        </div>
+        <div class="hud-card">
+          <p class="label">Dice remaining</p>
+          <h3>{localState.dice.available.length}</h3>
+          <p class="sub">Leg {localState.leg.rolled_count + 1}</p>
+        </div>
+        <div class="hud-card">
+          <p class="label">Track</p>
+          <h3>{localState.track_len}</h3>
+          <p class="sub">Horses {localState.horse_count}</p>
+        </div>
+        <div class="hud-card">
+          <p class="label">Players</p>
+          <div class="coins">
+            {#each localState.players as player, idx}
+              <div class="coin">
+                <span>P{idx + 1}</span>
+                <strong>{player.coins}</strong>
+                {#if isAiPlayer(idx)}
+                  <small>AI</small>
+                {:else}
+                  <small>Human</small>
+                {/if}
+                {#each coinToasts.filter((t) => t.player === idx) as toast}
+                  <span class="toast">{toast.message}</span>
+                {/each}
+              </div>
             {/each}
-          </ul>
+          </div>
         </div>
-      {/if}
-      <div class="log">
-        <strong>Events:</strong>
-        <ul>
-          {#each localState.events as evt}
-            <li>{eventLabel(evt)}</li>
-          {/each}
-        </ul>
       </div>
-      {#if !isGameOver(localState)}
-        <div style="margin-top: 1rem;">
-          <button on:click={endLocalGame}>End Game</button>
+
+      <div class="game-layout">
+        <div class="board-panel">
+          <div class="board" style={`--cols:${boardColumns(localState)}`}>
+            {#each localState.board as space, idx}
+              <div
+                class={`space ${highlightedSpaces.includes(idx) ? 'space--active' : ''} ${
+                  tileFlash === idx ? 'space--flash' : ''
+                }`}
+              >
+                <div class="space-index">{idx}</div>
+                {#if space.tile}
+                  <div class={`tile ${space.tile.effect === 'oasis_plus_one' ? 'tile--plus' : 'tile--minus'}`}>
+                    {space.tile.effect === 'oasis_plus_one' ? '+1' : '-1'}
+                    <span>P{space.tile.owner + 1}</span>
+                  </div>
+                {/if}
+                <div class="stack">
+                  {#each space.stack as horse}
+                    <span
+                      class={`chip ${highlightedHorse === horse ? 'chip--active' : ''}`}
+                      style={`--chip:${horseColors[horse % horseColors.length]}`}
+                    >
+                      H{horse + 1}
+                    </span>
+                  {/each}
+                </div>
+              </div>
+            {/each}
+          </div>
+          <div class="event-log">
+            <h4>Full game log</h4>
+            <ul>
+              {#each eventHistory as evt}
+                <li>{eventLabel(evt)}</li>
+              {/each}
+            </ul>
+            {#if eventHistory.length === 0}
+              <p class="status">No events yet.</p>
+            {/if}
+            {#if activeEvent}
+              <div class="event-now">Now: {eventLabel(activeEvent)}</div>
+            {/if}
+          </div>
+        </div>
+
+        <aside class="sidebar">
+          <div class="action-panel">
+            <h3>Actions</h3>
+            <button disabled={!legalRoll() || actionDisabled()} on:click={() => runLocalAction({ type: 'roll' })}>
+              Roll
+            </button>
+
+            {#if localState}
+              <div class="action-block">
+                <label for="place-tile-select">Place tile</label>
+                <select id="place-tile-select" bind:value={selectedTile}>
+                  <option value="" disabled>Choose space</option>
+                  {#each localState.board as space, idx}
+                    {#if idx > 0 && idx < localState.track_len}
+                      <option value={`${idx}|oasis_plus_one`}>Space {idx} (+1)</option>
+                      <option value={`${idx}|mirage_minus_one`}>Space {idx} (-1)</option>
+                    {/if}
+                  {/each}
+                </select>
+                <button
+                  disabled={!selectedTile || actionDisabled()}
+                  on:click={() => {
+                    if (!selectedTile) return;
+                    const [at, effect] = selectedTile.split('|');
+                    runLocalAction({ type: 'place_tile', at: Number(at), effect: parseTileEffect(effect) });
+                    selectedTile = '';
+                  }}
+                >
+                  Place tile
+                </button>
+              </div>
+            {/if}
+
+            {#if localState}
+              <div class="action-block">
+                <label for="leg-bet-select">Take leg bet</label>
+                <select id="leg-bet-select" bind:value={selectedLegBet}>
+                  <option value="" disabled>Choose horse</option>
+                  {#each localState.horses as horse}
+                    <option value={horse}>{horseLabel(horse)}</option>
+                  {/each}
+                </select>
+                <button
+                  disabled={selectedLegBet === null || actionDisabled()}
+                  on:click={() => {
+                    if (selectedLegBet === null) return;
+                    runLocalAction({ type: 'take_leg_bet', horse: Number(selectedLegBet) });
+                    selectedLegBet = null;
+                  }}
+                >
+                  Take leg bet
+                </button>
+              </div>
+
+              <div class="action-block">
+                <label for="final-bet-select">Final bet</label>
+                <select id="final-bet-select" bind:value={selectedFinalBet}>
+                  <option value="" disabled>Choose bet</option>
+                  <optgroup label="Winner">
+                    {#each localState.horses as horse}
+                      <option value={`winner|${horse}`}>Winner – {horseLabel(horse)}</option>
+                    {/each}
+                  </optgroup>
+                  <optgroup label="Loser">
+                    {#each localState.horses as horse}
+                      <option value={`loser|${horse}`}>Loser – {horseLabel(horse)}</option>
+                    {/each}
+                  </optgroup>
+                </select>
+                <button
+                  disabled={!selectedFinalBet || actionDisabled()}
+                  on:click={() => {
+                    if (!selectedFinalBet) return;
+                    const [kind, horse] = selectedFinalBet.split('|');
+                    runLocalAction({
+                      type: 'take_final_bet',
+                      kind: parseFinalBetKind(kind),
+                      horse: Number(horse)
+                    });
+                    selectedFinalBet = '';
+                  }}
+                >
+                  Take final bet
+                </button>
+              </div>
+            {/if}
+          </div>
+
+          <div class="bets-panel">
+            <h3>Leg bets</h3>
+            {#each legBetSupplyEntries(localState) as entry}
+              <div class="bet-row">
+                <span>{horseLabel(entry.horse)}</span>
+                <div class="payouts">
+                  {#each entry.payouts as payout}
+                    <span>{payout}</span>
+                  {/each}
+                  {#if entry.payouts.length === 0}
+                    <span class="empty">empty</span>
+                  {/if}
+                </div>
+              </div>
+            {/each}
+          </div>
+
+          <div class="bets-panel">
+            <h3>Final bets</h3>
+            {#each localState.players as player, idx}
+              <div class="bet-row">
+                <span>P{idx + 1}</span>
+                <div class="payouts">
+                  {#each finalBetsForPlayer(localState, idx) as bet}
+                    <span>{bet.kind} H{bet.horse + 1}</span>
+                  {/each}
+                  {#if finalBetsForPlayer(localState, idx).length === 0}
+                    <span class="empty">none</span>
+                  {/if}
+                </div>
+              </div>
+            {/each}
+          </div>
+        </aside>
+      </div>
+
+      {#if isGameOver(localState)}
+        <div class="panel muted" style="margin-top: 1.5rem;">
+          <div class="panel-header">
+            <h3>Final standings</h3>
+            <button on:click={startLocalGame}>New game</button>
+          </div>
+          <div class="coins">
+            {#each gameStandings(localState) as entry}
+              <div class="coin">
+                <span>P{entry[0] + 1}</span>
+                <strong>{entry[1]}</strong>
+              </div>
+            {/each}
+          </div>
         </div>
       {/if}
     {/if}
-    <p class="status">{localStatus}</p>
   </section>
 
-  <section class="card">
-    <div class="section-title">
-      <span class="pill">Multiplayer (WS)</span>
-      <span>Server authoritative</span>
+  <section class="panel muted">
+    <div class="panel-header">
+      <h2>Multiplayer</h2>
+      <p class="status">Not updated in this milestone.</p>
     </div>
-    <div class="row" style="margin-bottom: 0.5rem;">
-      <input placeholder="Your name" bind:value={myName} />
-    </div>
-    <div class="row" style="margin-bottom: 0.5rem;">
-      <input type="number" min="2" max="8" bind:value={createNumPlayers} />
-      <input type="number" bind:value={createSeed} placeholder="Seed" />
-      <input type="number" min="8" max="30" bind:value={createTrackLen} placeholder="Track" />
-      <input type="number" min="2" max="8" bind:value={createHorseCount} placeholder="Horses" />
-      <button on:click={createRoom}>Create Room</button>
-    </div>
-    <div class="row" style="margin-bottom: 0.5rem;">
-      <input placeholder="Room code" bind:value={roomCode} />
-      <button on:click={joinRoom}>Join Room</button>
-    </div>
-
-    {#if serverState}
-      <p>Room: {roomCode} ({roomId})</p>
-      <p>Phase: {serverState.phase} • Current player: P{serverState.current_player + 1}</p>
-      <p>Dice left: {serverState.dice.available.length}</p>
-      <pre>{formatBoard(serverState)}</pre>
-      <div class="row">
-        <button on:click={() => submitRemoteAction({ type: 'roll' })}>Roll</button>
-        <button
-          on:click={() => submitRemoteAction({ type: 'place_tile', at: tilePos, effect: tileEffect })}
-        >
-          Place Tile
-        </button>
-        <button on:click={() => submitRemoteAction({ type: 'take_leg_bet', horse: betHorse })}>
-          Take Leg Bet
-        </button>
-        <button
-          on:click={() =>
-            submitRemoteAction({ type: 'take_final_bet', kind: finalBetKind, horse: finalBetHorse })}
-        >
-          Final Bet
-        </button>
-      </div>
-      <div class="row" style="margin-top: 0.5rem;">
-        {#each serverPlayers as p}
-          <div class="pill">P{p.id + 1}: {p.name}</div>
-        {/each}
-      </div>
-      <div class="row" style="margin-top: 0.5rem;">
-        {#each serverState.players as p, idx}
-          <div class="pill">P{idx + 1} coins: {p.coins}</div>
-        {/each}
-      </div>
-      <div class="log">
-        <strong>Events:</strong>
-        <ul>
-          {#each serverEvents as evt}
-            <li>{eventLabel(evt)}</li>
-          {/each}
-        </ul>
-      </div>
-    {/if}
-    <p class="status">{serverStatus}</p>
+    <p>Multiplayer UI remains basic and will be revisited later.</p>
   </section>
+
+  {#if banner && !(localState && isGameOver(localState))}
+    <div class="banner">
+      <div>
+        <h3>{banner.title}</h3>
+        {#if banner.subtitle}
+          <p>{banner.subtitle}</p>
+        {/if}
+        {#if localState && isGameOver(localState)}
+          <button on:click={startLocalGame}>New game</button>
+        {/if}
+      </div>
+    </div>
+  {/if}
+
+  {#if localState}
+    <details class="debug">
+      <summary>Debug state</summary>
+      <pre>{formatBoard(localState)}</pre>
+    </details>
+  {/if}
 </main>

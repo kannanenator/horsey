@@ -34,15 +34,15 @@ The engine now supports a minimal, deterministic Horsey game loop:
 - Legs score after all dice rolled; game ends when a horse crosses the track length.
 - Track length and number of horses are configurable at game start.
 
-### Solo (local WASM)
+### Solo vs AI (local WASM)
 1. Open `http://localhost:5173`.
-2. Choose player count, seed, track length, and number of horses, then start a local game.
+2. Choose player count, AI player count, difficulty, seed, track length, and number of horses, then start a local game.
 3. Use the action buttons that are currently legal (via WASM `legal_actions`).
+4. AI turns run automatically; tweak difficulty and seed to reproduce results.
+5. Adjust animation speed or toggle “Skip animations” for instant playback.
 
 ### Multiplayer (WS, server authoritative)
-1. Create a room (choose player count, seed, track length, and number of horses) or join with a room code.
-2. Send actions over WebSocket; server validates turn order and legality using the shared core.
-3. Events and state updates broadcast to all players.
+Multiplayer exists but is not updated in this milestone.
 
 ## Development
 

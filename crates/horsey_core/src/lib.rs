@@ -106,6 +106,7 @@ pub enum Action {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum Event {
     DieDrawn {
+        player: PlayerId,
         horse: HorseId,
         value: u8,
     },
@@ -114,6 +115,21 @@ pub enum Event {
         from: u8,
         to: u8,
         carried: Vec<HorseId>,
+    },
+    TilePlaced {
+        player: PlayerId,
+        at: u8,
+        effect: TileEffect,
+    },
+    LegBetTaken {
+        player: PlayerId,
+        horse: HorseId,
+        payout: i32,
+    },
+    FinalBetTaken {
+        player: PlayerId,
+        kind: FinalBetKind,
+        horse: HorseId,
     },
     TileTriggered {
         at: u8,
@@ -222,11 +238,10 @@ pub fn new_game(num_players: u8, seed: u64, track_len: u8, horse_count: u8) -> G
         });
     }
 
-    let mut rng = Rng::new(if seed == 0 { DEFAULT_SEED } else { seed });
-    // initial placement
-    for horse in horses.iter().copied() {
-        let roll = rng.next_roll();
-        initial_place(&mut board, track_len, horse, roll);
+    let rng = Rng::new(if seed == 0 { DEFAULT_SEED } else { seed });
+    // initial placement: all horses start at space 0
+    if let Some(start) = board.get_mut(0) {
+        start.stack = horses.clone();
     }
 
     GameState {
@@ -324,7 +339,11 @@ pub fn apply_action(
             let die_index = rng.next_range(next.dice.available.len() as u32) as usize;
             let horse = next.dice.available.swap_remove(die_index);
             let roll = rng.next_roll();
-            next.events.push(Event::DieDrawn { horse, value: roll });
+            next.events.push(Event::DieDrawn {
+                player,
+                horse,
+                value: roll,
+            });
 
             let (from, to, carried, tile_owner, tile_effect) = move_horse(&mut next, horse, roll);
             next.events.push(Event::HorseMoved {
@@ -376,6 +395,11 @@ pub fn apply_action(
                 .ok_or(GameError::InvalidAction("tile position invalid".into()))?;
             space.tile = Some(Tile {
                 owner: player,
+                effect: effect.clone(),
+            });
+            next.events.push(Event::TilePlaced {
+                player,
+                at,
                 effect,
             });
             advance_player(&mut next);
@@ -392,12 +416,25 @@ pub fn apply_action(
             next.players[player as usize]
                 .leg_bets
                 .push(LegBet { horse, payout });
+            next.events.push(Event::LegBetTaken {
+                player,
+                horse,
+                payout,
+            });
             advance_player(&mut next);
         }
         Action::TakeFinalBet { kind, horse } => {
             next.players[player as usize]
                 .final_bets
-                .push(FinalBet { kind, horse });
+                .push(FinalBet {
+                    kind: kind.clone(),
+                    horse,
+                });
+            next.events.push(Event::FinalBetTaken {
+                player,
+                kind,
+                horse,
+            });
             advance_player(&mut next);
         }
     }
@@ -432,6 +469,9 @@ fn end_leg(state: &mut GameState) {
     state.events.push(Event::LegEnded {
         standings: standings.clone(),
     });
+    for space in state.board.iter_mut() {
+        space.tile = None;
+    }
     state.leg.leg_bet_supply = default_leg_bets(state.horse_count);
     state.leg.rolled_count = 0;
     state.dice.available = (0..state.horse_count as HorseId).collect();
@@ -525,7 +565,17 @@ fn move_horse(
 ) -> (u8, u8, Vec<HorseId>, Option<PlayerId>, Option<TileEffect>) {
     let (pos, stack_idx) =
         horse_position(&state.board, horse).expect("horse must exist on board to move");
-    let moving_stack: Vec<HorseId> = state.board[pos].stack.split_off(stack_idx);
+    let moving_stack: Vec<HorseId> = if pos == 0 {
+        // Start space does not enforce stacking order: move only the selected horse.
+        let stack = &mut state.board[pos].stack;
+        if let Some(index) = stack.iter().position(|c| *c == horse) {
+            vec![stack.remove(index)]
+        } else {
+            vec![horse]
+        }
+    } else {
+        state.board[pos].stack.split_off(stack_idx)
+    };
     let target = pos as i32 + distance as i32;
     let mut target = target.clamp(0, state.track_len as i32) as u8;
 
@@ -566,14 +616,6 @@ fn place_moving_stack(board: &mut [Space], mut stack: Vec<HorseId>, target: u8, 
             space.stack.extend(stack.drain(..));
         }
     }
-}
-
-fn initial_place(board: &mut [Space], track_len: u8, horse: HorseId, distance: u8) {
-    let origin = board.get_mut(0).expect("track must have start");
-    origin.stack.push(horse);
-    let target = (distance as usize).min(track_len as usize);
-    let moving = origin.stack.split_off(origin.stack.len() - 1);
-    place_moving_stack(board, moving, target as u8, false);
 }
 
 fn payout_leg_bets(state: &mut GameState, first: Option<HorseId>, second: Option<HorseId>) {

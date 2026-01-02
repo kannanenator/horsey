@@ -1,4 +1,5 @@
 import init, {
+  ai_choose_action as coreAiChoose,
   apply_action as coreApply,
   legal_actions as coreLegal,
   new_game as coreNewGame,
@@ -37,4 +38,14 @@ export async function applyAction(state: unknown, player: number, action: unknow
 export async function stateHash(state: unknown) {
   await ensureInit();
   return coreHash(state as any);
+}
+
+export async function aiChooseAction(
+  state: unknown,
+  player: number,
+  difficulty: string,
+  aiSeed: number
+) {
+  await ensureInit();
+  return coreAiChoose(state as any, player, difficulty, BigInt(aiSeed));
 }

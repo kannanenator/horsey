@@ -6,3 +6,6 @@ license = { workspace = true }
 rust-version = { workspace = true }
 
 [dependencies]
+horsey_core = { path = "../horsey_core" }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }

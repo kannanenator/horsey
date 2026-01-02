@@ -252,6 +252,11 @@ dependencies = [
 [[package]]
 name = "horsey_ai"
 version = "0.1.0"
+dependencies = [
+ "horsey_core",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "horsey_core"
@@ -289,6 +294,7 @@ dependencies = [
 name = "horsey_wasm"
 version = "0.1.0"
 dependencies = [
+ "horsey_ai",
  "horsey_core",
  "serde",
  "serde-wasm-bindgen",
