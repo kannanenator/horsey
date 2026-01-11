@@ -6,6 +6,7 @@ pub type PlayerId = u8;
 
 pub const DEFAULT_TRACK_LEN: u8 = 16;
 pub const DEFAULT_HORSE_COUNT: u8 = 5;
+pub const DEFAULT_REVERSE_HORSE_COUNT: u8 = 2;
 pub const STARTING_COINS: i32 = 3;
 const DEFAULT_SEED: u64 = 42;
 
@@ -13,8 +14,10 @@ const DEFAULT_SEED: u64 = 42;
 pub struct GameState {
     pub phase: Phase,
     pub track_len: u8,
+    pub normal_horse_count: u8,
     pub horse_count: u8,
     pub horses: Vec<HorseId>,
+    pub horse_kinds: Vec<HorseKind>,
     pub board: Vec<Space>,
     pub dice: DiceState,
     pub players: Vec<PlayerState>,
@@ -42,6 +45,16 @@ pub enum TileEffect {
     OasisPlusOne,
     #[serde(rename = "mirage_minus_one")]
     MirageMinusOne,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum HorseKind {
+    #[serde(rename = "normal")]
+    Normal,
+    #[serde(rename = "reverse_black")]
+    ReverseBlack,
+    #[serde(rename = "reverse_white")]
+    ReverseWhite,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -216,11 +229,13 @@ pub fn new_game(num_players: u8, seed: u64, track_len: u8, horse_count: u8) -> G
     } else {
         track_len.max(8)
     };
-    let horse_count = if horse_count == 0 {
+    let normal_horse_count = if horse_count == 0 {
         DEFAULT_HORSE_COUNT
     } else {
         horse_count.max(2).min(8)
     };
+    let reverse_horse_count = DEFAULT_REVERSE_HORSE_COUNT;
+    let horse_count = normal_horse_count + reverse_horse_count;
     let mut board = vec![
         Space {
             stack: Vec::new(),
@@ -229,6 +244,12 @@ pub fn new_game(num_players: u8, seed: u64, track_len: u8, horse_count: u8) -> G
         track_len as usize + 1
     ];
     let horses: Vec<HorseId> = (0..horse_count as HorseId).collect();
+    let mut horse_kinds = Vec::with_capacity(horse_count as usize);
+    for _ in 0..normal_horse_count {
+        horse_kinds.push(HorseKind::Normal);
+    }
+    horse_kinds.push(HorseKind::ReverseBlack);
+    horse_kinds.push(HorseKind::ReverseWhite);
     let mut players = Vec::new();
     for _ in 0..num_players.max(2).min(8) {
         players.push(PlayerState {
@@ -247,8 +268,10 @@ pub fn new_game(num_players: u8, seed: u64, track_len: u8, horse_count: u8) -> G
     GameState {
         phase: Phase::InLeg,
         track_len,
+        normal_horse_count,
         horse_count,
         horses,
+        horse_kinds,
         board,
         dice: DiceState {
             available: (0..horse_count as HorseId).collect(),
@@ -257,7 +280,7 @@ pub fn new_game(num_players: u8, seed: u64, track_len: u8, horse_count: u8) -> G
         players,
         current_player: 0,
         leg: LegState {
-            leg_bet_supply: default_leg_bets(horse_count),
+            leg_bet_supply: default_leg_bets(normal_horse_count),
             rolled_count: 0,
         },
         events: Vec::new(),
@@ -290,7 +313,7 @@ pub fn legal_actions(state: &GameState, player: PlayerId) -> Vec<Action> {
                         }
                     }
                 }
-                for horse in state.horses.iter().copied() {
+                for horse in 0..state.normal_horse_count as HorseId {
                     if let Some(supply) = state.leg.leg_bet_supply.get(&horse) {
                         if !supply.is_empty() {
                             actions.push(Action::TakeLegBet { horse });
@@ -397,11 +420,7 @@ pub fn apply_action(
                 owner: player,
                 effect: effect.clone(),
             });
-            next.events.push(Event::TilePlaced {
-                player,
-                at,
-                effect,
-            });
+            next.events.push(Event::TilePlaced { player, at, effect });
             advance_player(&mut next);
         }
         Action::TakeLegBet { horse } => {
@@ -424,12 +443,10 @@ pub fn apply_action(
             advance_player(&mut next);
         }
         Action::TakeFinalBet { kind, horse } => {
-            next.players[player as usize]
-                .final_bets
-                .push(FinalBet {
-                    kind: kind.clone(),
-                    horse,
-                });
+            next.players[player as usize].final_bets.push(FinalBet {
+                kind: kind.clone(),
+                horse,
+            });
             next.events.push(Event::FinalBetTaken {
                 player,
                 kind,
@@ -472,7 +489,7 @@ fn end_leg(state: &mut GameState) {
     for space in state.board.iter_mut() {
         space.tile = None;
     }
-    state.leg.leg_bet_supply = default_leg_bets(state.horse_count);
+    state.leg.leg_bet_supply = default_leg_bets(state.normal_horse_count);
     state.leg.rolled_count = 0;
     state.dice.available = (0..state.horse_count as HorseId).collect();
     // keep current player rotated where it left off
@@ -558,6 +575,14 @@ fn horse_position(board: &[Space], horse: HorseId) -> Option<(usize, usize)> {
     None
 }
 
+fn is_reverse_horse(state: &GameState, horse: HorseId) -> bool {
+    state
+        .horse_kinds
+        .get(horse as usize)
+        .map(|kind| matches!(kind, HorseKind::ReverseBlack | HorseKind::ReverseWhite))
+        .unwrap_or(false)
+}
+
 fn move_horse(
     state: &mut GameState,
     horse: HorseId,
@@ -576,8 +601,13 @@ fn move_horse(
     } else {
         state.board[pos].stack.split_off(stack_idx)
     };
-    let target = pos as i32 + distance as i32;
-    let mut target = target.clamp(0, state.track_len as i32) as u8;
+    let reverse = is_reverse_horse(state, horse);
+    let mut target = if reverse {
+        wrap_position(pos as i32, -(distance as i32), state.track_len)
+    } else {
+        let target = pos as i32 + distance as i32;
+        target.clamp(0, state.track_len as i32) as u8
+    };
 
     let mut tile_owner = None;
     let mut tile_effect = None;
@@ -587,10 +617,18 @@ fn move_horse(
             tile_effect = Some(tile.effect.clone());
             match tile.effect {
                 TileEffect::OasisPlusOne => {
-                    target = (target + 1).min(state.track_len);
+                    target = if reverse {
+                        wrap_position(target as i32, 1, state.track_len)
+                    } else {
+                        (target + 1).min(state.track_len)
+                    };
                 }
                 TileEffect::MirageMinusOne => {
-                    target = target.saturating_sub(1);
+                    target = if reverse {
+                        wrap_position(target as i32, -1, state.track_len)
+                    } else {
+                        target.saturating_sub(1)
+                    };
                 }
             }
         }
@@ -604,6 +642,15 @@ fn move_horse(
     );
 
     (pos as u8, target, moving_stack, tile_owner, tile_effect)
+}
+
+fn wrap_position(pos: i32, delta: i32, track_len: u8) -> u8 {
+    let size = track_len as i32 + 1;
+    let mut next = (pos + delta) % size;
+    if next < 0 {
+        next += size;
+    }
+    next as u8
 }
 
 fn place_moving_stack(board: &mut [Space], mut stack: Vec<HorseId>, target: u8, place_below: bool) {
